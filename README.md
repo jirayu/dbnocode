@@ -46,6 +46,10 @@ That is a complete app: a customer table, an entry form, and a browsable list.
 | **Menus & navigation** | Pulldown top-bar menus or a center launcher, hotkeys, module `INCLUDE`s |
 | **Multi-user backends** | Optional shared server for PostgreSQL / Firebird / libSQL — run with a local file, or go remote |
 
+## Writing your own application
+
+See `docs/dsl_script_guide.md` for syntax and field flags.
+
 ## Quick start
 
 ```bash
