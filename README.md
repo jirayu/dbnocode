@@ -127,6 +127,9 @@ DATASOURCE "myapp_db" ADAPTER "firebird"    # Firebird
 
 ## Learning & reference
 
+- **[`docs/dsl_script_guide.md`](docs/dsl_script_guide.md)** — script authoring cheat sheet:
+  exact block terminators, complete flag list, common errors, working example.
+  **Read this before giving the DSL to any tools.**
 - **[`docs/dsl_tutorial.md`](docs/dsl_tutorial.md)** — step-by-step tutorial:
   forms, fields, details, scripts, stock, menus, reports, users.
 - **[`docs/canonical_dsl.md`](docs/canonical_dsl.md)** — the canonical DSL reference.
