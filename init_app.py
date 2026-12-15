@@ -63,6 +63,8 @@ COPY_ENGINE = [
     'tui/thai_tk_child.py',
     'tui/thai_util.py',
     # DSL documentation
+    'docs/nocodeconfig.md',
+    'docs/nocodeserver.md',
     'docs/ai_app_builder.md',
     'docs/dsl_script_guide.md',
     'docs/bnf_gramma.txt',
@@ -176,10 +178,12 @@ in a single `.dsl` text file — no Python coding required.
 1. **`docs/dsl_script_guide.md`** — syntax cheat sheet (start here)
 2. **`docs/ai_app_builder.md`** — build the app with an AI assistant,
    step by step, with prompts and a test checklist
-3. **`docs/bnf_gramma.txt`** — formal BNF grammar
-4. **`docs/tutorial.txt`** — step-by-step tutorial with examples
-5. **`docs/dsl_tutorial.md`** / **`docs/canonical_dsl.md`** — reference
-6. An existing sample script from `scripts/` for reference
+3. **`docs/nocodeserver.md`** — shared database server guide
+4. **`docs/nocodeconfig.md`** — company / connection profile reference
+5. **`docs/bnf_gramma.txt`** — formal BNF grammar
+6. **`docs/tutorial.txt`** — step-by-step tutorial with examples
+7. **`docs/dsl_tutorial.md`** / **`docs/canonical_dsl.md`** — reference
+8. An existing sample script from `scripts/` for reference
 
 ### Building screens with an AI assistant
 Open **`docs/ai_app_builder.md`** and follow the steps: give the

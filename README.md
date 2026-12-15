@@ -165,6 +165,7 @@ plan: [`docs/pyrodb_backend_assessment.md`](docs/pyrodb_backend_assessment.md).
 - `dsl_tui_app.exe` — the runtime (bundles engine + scripts, no Python needed)
 - `dbnocode_init.exe` — project initializer your end users can run
 - `dbnocode-server.exe` / `dbnocode-fbserver.exe` — optional shared backends
+  (guide: [`docs/nocodeserver.md`](docs/nocodeserver.md))
 
 ## Learning & reference
 
@@ -178,6 +179,11 @@ plan: [`docs/pyrodb_backend_assessment.md`](docs/pyrodb_backend_assessment.md).
 - **[`docs/canonical_dsl.md`](docs/canonical_dsl.md)** — the canonical DSL reference.
 - **[`docs/grammar.ebnf`](docs/grammar.ebnf)** — formal grammar.
 - **[`docs/tutorial.txt`](docs/tutorial.txt)** — long-form worked tutorial.
+- **[`docs/nocodeserver.md`](docs/nocodeserver.md)** — NocodeServer guide:
+  shared database server, manager window, security, data files, troubleshooting.
+- **[`docs/nocodeconfig.md`](docs/nocodeconfig.md)** — NocodeConfig reference:
+  `remote_connections.json` fields per database type, company dialog mapping,
+  per-user files and common problems.
 - **[`REVIEW.md`](REVIEW.md)** — architecture notes, known limitations and the
   remediation roadmap.
 
