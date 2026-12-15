@@ -623,13 +623,18 @@ class ContinueSignal(Exception):
 
 
 class ScriptExecutor:
+    # Set by the runner: called as hook(table, rowid, doc, deleted) after a
+    # script writes a doc row, so the lookup/listing cache stays fresh
+    # (a PO post updates item.on_order without going through the form save).
+    write_hook = None
     """Execute parsed script AST against a database."""
 
     def __init__(self, db, scripts: Dict[str, list] = None,
-                 settings_fn=None):
+                 settings_fn=None, write_hook=None):
         self.db = db
         self.scripts = scripts or {}
         self._settings_fn = settings_fn  # callable(key, default) -> value
+        self.write_hook = write_hook
 
     def run(self, instructions: List[dict], ctx: dict) -> str:
         """Execute instructions. Returns OK message or empty string.
@@ -727,6 +732,84 @@ class ScriptExecutor:
         # Clean up loop var
         ctx["vars"].pop(var_name, None)
 
+    def _query_field_eq(self, table: str, field: str, value):
+        """``SELECT rowid, data`` for docs whose field equals a string.
+
+        Uses the JSON text scan (the value is a literal substring) so a
+        per-line lookup such as STOCK RECEIVE's ``part_no`` does not read the
+        whole item table from a WAN server.
+        """
+        full = f'SELECT rowid, data FROM "{table}"'
+        if isinstance(value, str):
+            if not value or "%" in value or "_" in value:
+                return self.db.query(full)
+        elif value is None:
+            return self.db.query(full)
+        token = json.dumps(field) + ": " + json.dumps(value)
+        try:
+            return self.db.query(f'{full} WHERE "data" LIKE ?', (f"%{token}%",))
+        except Exception:
+            return self.db.query(full)
+
+    def _query_field_in(self, table: str, field: str, values):
+        """Rows whose field equals any of the values (one server-side scan)."""
+        full = f'SELECT rowid, data FROM "{table}"'
+        wanted = []
+        for value in values or []:
+            if not isinstance(value, str) or not value:
+                continue
+            if "%" in value or "_" in value:
+                return self.db.query(full)
+            wanted.append(value)
+        wanted = list(dict.fromkeys(wanted))
+        if not wanted:
+            return self.db.query(full)
+        clause = " OR ".join(['"data" LIKE ?'] * len(wanted))
+        params = tuple(f"%{json.dumps(field)}: {json.dumps(v)}%"
+                       for v in wanted)
+        try:
+            return self.db.query(f'{full} WHERE {clause}', params)
+        except Exception:
+            return self.db.query(full)
+
+    def _doc_filter_sql(self, table: str, where: list, ctx):
+        """Push simple ``field = 'text'`` WHERE clauses into the SQL scan.
+
+        Doc tables store JSON in one column, so a FETCH without ``_rowid``
+        used to read EVERY row and filter in Python: a PO post line
+        (``FETCH item ... WHERE part_no = ...``) re-read the whole 3,000-row
+        item table over the WAN for each line and froze the app. The value of
+        a string equality is a literal substring of the JSON text, so the
+        filter can run in the database (one round trip, a few rows back).
+        """
+        if not getattr(self.db, "supports_json_like", True):
+            # PyroDB's SQL surface rejects ``"data" LIKE ?``; skip the pushdown
+            # instead of paying a failed round trip on every FETCH.
+            return None, ()
+        clauses = []
+        params = []
+        for clause in where or []:
+            field = clause.get("field")
+            op = clause.get("op")
+            if not field or field.startswith("_") or op not in ("=", "=="):
+                continue
+            try:
+                value = self._eval(clause["expr"], ctx)
+            except Exception:
+                continue
+            if not isinstance(value, str) or not value:
+                continue
+            if "%" in value or "_" in value:
+                continue        # LIKE wildcards — keep the exact Python match
+            token = json.dumps(field) + ": " + json.dumps(value)
+            clauses.append('"data" LIKE ?')
+            params.append(f"%{token}%")
+        if not clauses:
+            return None, ()
+        sql = (f'SELECT rowid, data FROM "{table}" WHERE '
+               + " AND ".join(clauses))
+        return sql, tuple(params)
+
     def _exec_fetch(self, inst, ctx):
         """FETCH var FROM table WHERE field = expr"""
         var_name = inst["var"]
@@ -737,7 +820,14 @@ class ScriptExecutor:
             rows = self.db.query(
                 f'SELECT rowid, data FROM "{table}" WHERE rowid=?', (rowid,))
         else:
-            rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
+            sql, params = self._doc_filter_sql(table, where, ctx)
+            if sql:
+                try:
+                    rows = self.db.query(sql, params)
+                except Exception:
+                    rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
+            else:
+                rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
         for row in rows:
             doc = json.loads(row.get("data", "{}"))
             doc["_rowid"] = row.get("rowid")
@@ -757,7 +847,14 @@ class ScriptExecutor:
             rows = self.db.query(
                 f'SELECT rowid, data FROM "{table}" WHERE rowid=?', (rowid,))
         else:
-            rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
+            sql, params = self._doc_filter_sql(table, where, ctx)
+            if sql:
+                try:
+                    rows = self.db.query(sql, params)
+                except Exception:
+                    rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
+            else:
+                rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
         for row in rows:
             doc = json.loads(row.get("data", "{}"))
             doc["_rowid"] = row.get("rowid")
@@ -769,6 +866,7 @@ class ScriptExecutor:
                 self.db.execute(
                     f'UPDATE "{table}" SET data=? WHERE rowid=?',
                     (json.dumps(clean), rowid))
+                self._notify_write(table, rowid, clean)
                 # Update any fetched var that points to this record
                 for vname, vval in ctx["vars"].items():
                     if isinstance(vval, dict) and vval.get("_rowid") == rowid:
@@ -785,6 +883,13 @@ class ScriptExecutor:
             doc[field] = val
         self.db.execute(f'INSERT INTO "{table}" (data) VALUES (?)',
                         (json.dumps(doc),))
+        try:
+            last = self.db.query(
+                f'SELECT MAX(rowid) as rid FROM "{table}"')
+            if last:
+                self._notify_write(table, last[0].get("rid"), doc)
+        except Exception:
+            pass
         # Store last insert rowid
         try:
             last = self.db.query(
@@ -803,7 +908,14 @@ class ScriptExecutor:
             rows = self.db.query(
                 f'SELECT rowid, data FROM "{table}" WHERE rowid=?', (rowid,))
         else:
-            rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
+            sql, params = self._doc_filter_sql(table, where, ctx)
+            if sql:
+                try:
+                    rows = self.db.query(sql, params)
+                except Exception:
+                    rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
+            else:
+                rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
         for row in rows:
             doc = json.loads(row.get("data", "{}"))
             doc["_rowid"] = row.get("rowid")
@@ -811,6 +923,7 @@ class ScriptExecutor:
                 self.db.execute(
                     f'DELETE FROM "{table}" WHERE rowid=?',
                     (row["rowid"],))
+                self._notify_write(table, row["rowid"], None, deleted=True)
 
     def _exec_stock(self, inst, ctx):
         """Execute a field-mapped inventory operation."""
@@ -835,6 +948,93 @@ class ScriptExecutor:
             else:
                 ctx["vars"]["line"] = previous
 
+    # ── location (warehouse_storage) adjustments ──
+
+    def _storage_rows(self, warehouse: str, part_no: str) -> list:
+        """warehouse_storage rows for one part+warehouse, FIFO by entry_date."""
+        docs = []
+        for row in self._query_field_eq("warehouse_storage", "part_no", part_no):
+            doc = json.loads(row.get("data", "{}"))
+            if str(doc.get("warehouse", "")) != warehouse:
+                continue
+            doc["_rowid"] = row.get("rowid")
+            docs.append(doc)
+        docs.sort(key=lambda d: str(d.get("entry_date", "")))
+        return docs
+
+    def _storage_write(self, doc: dict):
+        clean = {k: v for k, v in doc.items() if k != "_rowid"}
+        self.db.execute('UPDATE "warehouse_storage" SET data=? WHERE rowid=?',
+                        (json.dumps(clean), doc["_rowid"]))
+        self._notify_write("warehouse_storage", doc["_rowid"], clean)
+
+    def _storage_out(self, warehouse: str, part_no: str, qty: float,
+                     ship: bool = False) -> float:
+        """Reduce location stock FIFO. ``ship`` consumes the picked quantity
+        (delivery), otherwise balance/available (issue, transfer)."""
+        remaining = qty
+        for attempt_ship in ((True, False) if ship else (False,)):
+            if remaining <= 1e-9:
+                break
+            for doc in self._storage_rows(warehouse, part_no):
+                if remaining <= 1e-9:
+                    break
+                cur = self._to_num(doc.get("on_hand", 0))
+                if attempt_ship:
+                    avail = self._to_num(doc.get("picked", 0))
+                    take = min(avail, cur, remaining)
+                    if take <= 0:
+                        continue
+                    doc["picked"] = round(avail - take, 6)
+                    doc["on_hand"] = round(cur - take, 6)
+                else:
+                    bal = self._to_num(doc.get("balance", cur))
+                    take = min(bal, cur, remaining)
+                    if take <= 0:
+                        continue
+                    doc["balance"] = round(bal - take, 6)
+                    doc["on_hand"] = round(cur - take, 6)
+                    doc["available"] = round(
+                        max(0.0, self._to_num(doc.get("available", 0)) - take), 6)
+                self._storage_write(doc)
+                remaining -= take
+        return qty - remaining
+
+    def _storage_in(self, warehouse: str, part_no: str, qty: float,
+                    ship: bool = False, create: bool = False,
+                    doc_no: str = "", uom: str = "", trans_date: str = "",
+                    lot_no: str = "", grn_no: str = "") -> float:
+        """Add stock back to a location (void issue, transfer in)."""
+        rows = self._storage_rows(warehouse, part_no)
+        if rows:
+            doc = rows[0]
+            cur = self._to_num(doc.get("on_hand", 0))
+            doc["on_hand"] = round(cur + qty, 6)
+            if ship:
+                doc["picked"] = round(self._to_num(doc.get("picked", 0)) + qty, 6)
+            else:
+                doc["balance"] = round(
+                    self._to_num(doc.get("balance", cur)) + qty, 6)
+                doc["available"] = round(
+                    self._to_num(doc.get("available", 0)) + qty, 6)
+            self._storage_write(doc)
+            return qty
+        if not create:
+            return 0.0
+        doc = {"part_no": part_no, "warehouse": warehouse,
+               "location": "R1C1L1", "on_hand": round(qty, 6),
+               "picked": qty if ship else 0.0,
+               "balance": 0.0 if ship else round(qty, 6),
+               "allocated": 0.0,
+               "available": 0.0 if ship else round(qty, 6),
+               "lot_no": lot_no, "grn_no": grn_no,
+               "entry_date": trans_date, "uom": uom}
+        _, rid = self.db.execute(
+            'INSERT INTO "warehouse_storage" (data) VALUES (?)',
+            (json.dumps(doc),))
+        self._notify_write("warehouse_storage", rid, doc)
+        return qty
+
     def _exec_stock_one(self, inst, ctx):
         """Execute one mapped stock row in the current script context."""
         mappings = inst.get("mappings", {})
@@ -853,6 +1053,8 @@ class ScriptExecutor:
         uom = values.get("UOM") or item.get("uom") or ""
         pack_uom = values.get("PACK_UOM") or item.get("pack_uom") or ""
         pack_qty = values.get("PACK_QTY") or item.get("pack_qty") or 0
+        pack_uom = self._effective_pack_uom(uom, pack_uom,
+                                            item.get("uom"), pack_qty)
         base_qty = self._base_qty(values.get("QTY"), uom, pack_uom, pack_qty)
         if base_qty <= 0:
             raise ScriptError(f"Stock quantity must be greater than zero: {part_no}")
@@ -868,6 +1070,14 @@ class ScriptExecutor:
         mapped_cost = (self._to_num(values.get("COST"))
                        if "COST" in values else None)
         item_cost = self._to_num(item.get("unit_cost", 0))
+        # A cost mapped from the line (COST line.unit_cost) is per the LINE
+        # UOM. When the line is in the pack UOM (2 BOX @ 5.00), the lot/card
+        # cost must be per base unit (0.50/EA) — otherwise inventory value is
+        # inflated by pack_qty.
+        if mapped_cost is not None:
+            pack_num = self._to_num(pack_qty)
+            if self._uom_needs_conversion(uom, pack_uom, pack_num):
+                mapped_cost = mapped_cost / pack_num
         demand_qty = 0.0
         if "DEMAND" in values:
             demand_qty = self._base_qty(
@@ -921,6 +1131,15 @@ class ScriptExecutor:
                 self._stock_recalc_item(item, oh_delta=-base_qty,
                                         demand_delta=-demand_qty)
             self._stock_save_item(item, ctx)
+            if warehouse:
+                if reverse:
+                    self._storage_in(warehouse, part_no, base_qty,
+                                     ship=demand_qty > 0, create=False,
+                                     doc_no=doc_no, uom=uom,
+                                     trans_date=trans_date, lot_no=lot_no)
+                else:
+                    self._storage_out(warehouse, part_no, base_qty,
+                                      ship=demand_qty > 0)
             self._stock_add_card(
                 item, trans_date, doc_no,
                 values.get("TYPE") or ("VOID-I" if reverse else "ISSUE"),
@@ -956,6 +1175,10 @@ class ScriptExecutor:
                     item, trans_date, doc_no,
                     values.get("TYPE") or "VOID-T",
                     base_qty, 0, cost)
+                self._storage_out(to_wh, part_no, base_qty)
+                self._storage_in(from_wh, part_no, base_qty, create=True,
+                                 doc_no=doc_no, uom=uom,
+                                 trans_date=trans_date, lot_no=lot_no)
             else:
                 shortage, _ = self._stock_remove_received_lot(
                     item["_rowid"], base_qty, "", from_wh, lot_no, ctx)
@@ -973,9 +1196,13 @@ class ScriptExecutor:
                     item, trans_date, doc_no,
                     values.get("TYPE_IN") or "TRF-IN",
                     base_qty, 0, cost)
+                self._storage_out(from_wh, part_no, base_qty)
+                self._storage_in(to_wh, part_no, base_qty, create=True,
+                                 doc_no=doc_no, uom=uom,
+                                 trans_date=trans_date, lot_no=lot_no)
 
     def _stock_find_item(self, part_no):
-        rows = self.db.query('SELECT rowid, data FROM "item"')
+        rows = self._query_field_eq("item", "part_no", str(part_no))
         for row in rows:
             doc = json.loads(row.get("data", "{}"))
             if str(doc.get("part_no", "")) == str(part_no):
@@ -1005,6 +1232,7 @@ class ScriptExecutor:
         clean = {key: value for key, value in item.items() if key != "_rowid"}
         self.db.execute('UPDATE "item" SET data=? WHERE rowid=?',
                         (json.dumps(clean), rowid))
+        self._notify_write("item", rowid, clean)
         for value in ctx.get("vars", {}).values():
             if (isinstance(value, dict) and value.get("_rowid") == rowid
                     and value.get("part_no") == item.get("part_no")):
@@ -1040,7 +1268,7 @@ class ScriptExecutor:
 
     def _stock_remove_received_lot(self, item_rowid, qty, doc_no,
                                    warehouse, lot_no, ctx):
-        rows = self.db.query('SELECT rowid, data FROM "item_lot"')
+        rows = self._query_field_eq("item_lot", "_parent_rowid", item_rowid)
         matches = []
         for row in rows:
             doc = json.loads(row.get("data", "{}"))
@@ -1170,7 +1398,14 @@ class ScriptExecutor:
             elif op == '<=':
                 return float(left) <= float(right)
         except (ValueError, TypeError):
-            return str(left) == str(right) if op == '=' else str(left) != str(right)
+            # Blank/non-numeric operands: only equality is meaningful. An
+            # ordering comparison must be False, never True — a blank
+            # received_qty used to look like "> 0".
+            if op in ('=', '=='):
+                return str(left) == str(right)
+            if op in ('!=', '<>'):
+                return str(left) != str(right)
+            return False
         return False
 
     def _coerce_for_compare(self, val):
@@ -1389,12 +1624,13 @@ class ScriptExecutor:
             return self._putaway_allocate(wh_id, grn_lines, for_cust,
                                           grn_no)
         elif name == 'PICKING_ALLOCATE':
-            # PICKING_ALLOCATE(warehouse, do_lines)
+            # PICKING_ALLOCATE(warehouse, do_lines [, customer])
             if len(vals) < 2:
                 return []
             wh_id = str(vals[0] or '').strip()
             do_lines = vals[1] if isinstance(vals[1], list) else []
-            return self._picking_allocate(wh_id, do_lines)
+            customer = str(vals[2] or '').strip() if len(vals) > 2 else ''
+            return self._picking_allocate(wh_id, do_lines, customer)
         elif name == 'PICKING_CONFIRM':
             # PICKING_CONFIRM(warehouse, pick_lines)
             if len(vals) < 2:
@@ -1800,6 +2036,29 @@ class ScriptExecutor:
         p = str(pack_uom or '').strip().upper()
         return bool(u and p and u == p)
 
+    @staticmethod
+    def _effective_pack_uom(uom, pack_uom, base_uom, pack_qty) -> str:
+        """Pack UOM to convert with when the master data is inconsistent.
+
+        Some items carry ``pack_uom == base uom`` (e.g. EA) even though
+        ``pack_qty`` and ``recv_uom``/``issue_uom`` say the transaction unit is
+        a pack of ``pack_qty`` base units. In that case the transaction UOM
+        *is* the pack (pystock's ``pack_cost``/``pack_price`` model), so
+        converting with the raw ``pack_uom`` would silently skip the ×pack_qty
+        step (250 BOX received as 250 EA instead of 750,000 EA).
+        """
+        u = str(uom or '').strip()
+        p = str(pack_uom or '').strip()
+        b = str(base_uom or '').strip()
+        try:
+            q = float(pack_qty or 0)
+        except (TypeError, ValueError):
+            q = 0.0
+        if (q > 1 and u and b and p and p.upper() == b.upper()
+                and u.upper() != b.upper()):
+            return u
+        return p
+
     @classmethod
     def _base_qty(cls, qty, uom, pack_uom, pack_qty) -> float:
         qty_num = cls._to_num(qty)
@@ -1819,28 +2078,34 @@ class ScriptExecutor:
     def _line_base_qty(self, row: dict, *qty_fields: str) -> float:
         if not isinstance(row, dict):
             return 0.0
+        uom = (row.get('uom') or row.get('recv_uom')
+               or row.get('issue_uom'))
+        pack_uom = self._effective_pack_uom(
+            uom, row.get('pack_uom'), row.get('base_uom'),
+            row.get('pack_qty'))
         for field in qty_fields:
             if field in row and str(row.get(field, '') or '').strip() != '':
-                return self._base_qty(row.get(field, 0), row.get('uom'),
-                                      row.get('pack_uom'),
-                                      row.get('pack_qty'))
+                return self._base_qty(row.get(field, 0), uom,
+                                      pack_uom, row.get('pack_qty'))
         return 0.0
 
     def _line_pack_count(self, row: dict, *qty_fields: str) -> float:
         if not isinstance(row, dict):
             return 0.0
+        uom = (row.get('uom') or row.get('recv_uom')
+               or row.get('issue_uom'))
+        pack_uom = self._effective_pack_uom(
+            uom, row.get('pack_uom'), row.get('base_uom'),
+            row.get('pack_qty'))
         for field in qty_fields:
             if field in row and str(row.get(field, '') or '').strip() != '':
                 qty_num = self._to_num(row.get(field, 0))
-                if self._uom_needs_conversion(row.get('uom'),
-                                              row.get('pack_uom'),
+                if self._uom_needs_conversion(uom, pack_uom,
                                               row.get('pack_qty')):
                     return qty_num
-                base_qty = self._base_qty(qty_num, row.get('uom'),
-                                          row.get('pack_uom'),
+                base_qty = self._base_qty(qty_num, uom, pack_uom,
                                           row.get('pack_qty'))
-                return self._display_qty(base_qty, row.get('pack_uom'),
-                                         row.get('pack_uom'),
+                return self._display_qty(base_qty, pack_uom, pack_uom,
                                          row.get('pack_qty'))
         return 0.0
 
@@ -2054,24 +2319,31 @@ class ScriptExecutor:
 
         return pa_lines
 
-    def _picking_allocate(self, wh_id: str, do_lines: list) -> list:
+    def _picking_allocate(self, wh_id: str, do_lines: list,
+                          customer: str = "") -> list:
         """Allocate DO lines from warehouse_storage using FIFO.
 
-        Queries warehouse_storage for matching part_no + warehouse,
-        sorted by entry_date asc. Takes from oldest stock first.
+        Queries warehouse_storage for matching part_no + warehouse (and, when
+        ``customer`` is given, only stock owned by that customer), sorted by
+        entry_date asc. Takes from oldest stock first.
         Returns list of pick_line dicts (does not modify storage).
         """
         if not wh_id or not do_lines:
             return []
 
+        customer = str(customer or '').strip()
+
         # Load warehouse_storage for this warehouse
         storage_by_part = {}
         try:
-            rows = self.db.query('SELECT rowid, data FROM "warehouse_storage"')
+            rows = self._query_field_eq("warehouse_storage", "warehouse", wh_id)
             for row in rows:
                 doc = json.loads(row.get("data", "{}"))
                 doc["_rowid"] = row.get("rowid")
                 if doc.get("warehouse") == wh_id:
+                    if (customer
+                            and str(doc.get("customer", "")).strip() != customer):
+                        continue
                     pn = doc.get("part_no", "")
                     balance = self._to_num(doc.get("balance", 0))
                     if pn and balance > 0.001:
@@ -2105,7 +2377,9 @@ class ScriptExecutor:
             storage = storage_by_part.get(part_no, [])
             remaining = need_base
             uom = str(ln.get('uom', '') or '').strip()
-            pack_uom = str(ln.get('pack_uom', '') or '').strip()
+            pack_uom = self._effective_pack_uom(
+                uom, ln.get('pack_uom'), ln.get('base_uom'),
+                ln.get('pack_qty'))
             pack_qty = self._to_num(ln.get('pack_qty', 0)) or 1
 
             for st in storage:
@@ -2154,7 +2428,8 @@ class ScriptExecutor:
         # Item CBM cache for location CBM reduction
         item_cbm = {}
         try:
-            rows = self.db.query('SELECT data FROM "item"')
+            parts = [str(pl.get("part_no", "") or "") for pl in pick_lines]
+            rows = self._query_field_in("item", "part_no", parts)
             for row in rows:
                 doc = json.loads(row.get("data", "{}"))
                 pn = doc.get("part_no", "")
@@ -2168,7 +2443,8 @@ class ScriptExecutor:
         # Pre-load warehouse_storage for fallback lookup
         storage_cache = []
         try:
-            all_ws = self.db.query('SELECT rowid, data FROM "warehouse_storage"')
+            all_ws = self._query_field_eq("warehouse_storage", "warehouse",
+                                          wh_id)
             for wr in all_ws:
                 wd = json.loads(wr.get("data", "{}"))
                 wd['_rowid'] = wr.get('rowid')
@@ -2178,52 +2454,104 @@ class ScriptExecutor:
                 raise
             self._log_err(e, "PICKING_CONFIRM storage cache")
 
+        # Resolve every line first: a picking confirmation is all-or-nothing,
+        # so an unmatchable line fails loudly instead of leaving the Picked
+        # column silently at zero.
+        resolved = []      # (doc, requested_base_qty, line)
+        unmatched = []
         for pl in pick_lines:
-            storage_rowid = pl.get('_storage_rowid') or pl.get('storage_rowid')
+            storage_rowid = (pl.get('_storage_rowid')
+                             or pl.get('storage_rowid'))
             pick_qty = self._to_num(pl.get('pick_base_qty', 0))
             if pick_qty <= 0:
-                pick_qty = self._base_qty(pl.get('pick_qty', 0), pl.get('uom'),
+                pick_qty = self._base_qty(pl.get('pick_qty', 0),
+                                          pl.get('uom'),
                                           pl.get('pack_uom'),
                                           pl.get('pack_qty'))
             part_no = str(pl.get('part_no', '') or '')
             loc_id = str(pl.get('loc_id', '') or '')
-
+            lot = str(pl.get('lot_no', '') or '')
             if pick_qty <= 0:
                 continue
 
-            # Update warehouse_storage
+            doc = None
+            if storage_rowid:
+                for sc in storage_cache:
+                    if str(sc.get('_rowid')) == str(storage_rowid):
+                        doc = sc
+                        break
+                if doc is not None and part_no and (
+                        str(doc.get('part_no', '')) != part_no):
+                    # A restored/older picking row can point at a recycled
+                    # storage id — never pick the wrong part because of it.
+                    doc = None
+                if doc is None:
+                    try:
+                        rows = self.db.query(
+                            'SELECT rowid, data FROM "warehouse_storage" '
+                            'WHERE rowid=?', (storage_rowid,))
+                    except Exception as e:
+                        if isinstance(e, _ConnLost):
+                            raise
+                        self._log_err(e, f"PICKING_CONFIRM load {part_no}")
+                        rows = []
+                    if rows:
+                        candidate = json.loads(rows[0].get("data", "{}"))
+                        if (not part_no
+                                or str(candidate.get('part_no', '')) == part_no):
+                            doc = candidate
+                            doc["_rowid"] = rows[0].get("rowid")
+                            storage_cache.append(doc)
+            if doc is None:
+                # Fallback: same part (+ lot/location when known), FIFO order
+                candidates = [
+                    sc for sc in storage_cache
+                    if str(sc.get('part_no', '')) == part_no
+                    and (not lot or str(sc.get('lot_no', '') or '') == lot)
+                    and (not loc_id
+                         or str(sc.get('location', '') or '') == loc_id)
+                    and self._to_num(sc.get('balance', 0)) > 0
+                ]
+                if candidates:
+                    candidates.sort(key=lambda r: str(
+                        r.get('entry_date', '') or ''))
+                    doc = candidates[0]
+            if doc is None or self._to_num(doc.get('balance', 0)) <= 0:
+                unmatched.append(
+                    f"{part_no} lot {lot or '-'} loc {loc_id or '-'}")
+                continue
+            resolved.append((doc, pick_qty, pl))
+
+        if unmatched:
+            more = (f" (+{len(unmatched) - 4} more)"
+                    if len(unmatched) > 4 else "")
+            raise ScriptError(
+                "No warehouse storage row to pick for: "
+                + "; ".join(unmatched[:4]) + more
+                + ". Regenerate the Picking List from the order.")
+
+        for doc, requested, pl in resolved:
+            storage_rowid = doc["_rowid"]
+            part_no = str(pl.get('part_no', '') or '')
+            loc_id = str(pl.get('loc_id', '') or '')
             try:
-                rows = []
-                if storage_rowid:
-                    rows = self.db.query(
-                        'SELECT rowid, data FROM "warehouse_storage" WHERE rowid=?',
-                        (storage_rowid,))
-                if not rows:
-                    # Fallback: match by part_no + lot_no + location
-                    lot = str(pl.get('lot_no', '') or '')
-                    for sc in storage_cache:
-                        if (str(sc.get('part_no', '')) == part_no
-                                and str(sc.get('lot_no', '') or '') == lot
-                                and str(sc.get('location', '') or '') == loc_id
-                                and self._to_num(sc.get('balance', 0)) > 0):
-                            storage_rowid = sc['_rowid']
-                            rows = self.db.query(
-                                'SELECT rowid, data FROM "warehouse_storage" WHERE rowid=?',
-                                (storage_rowid,))
-                            break
-                if not rows:
+                # Confirm = increase picked, reduce balance, refresh available.
+                # on_hand stays unchanged — only the DO post reduces item stock.
+                balance = self._to_num(doc.get('balance', 0))
+                actual = min(requested, balance)
+                if actual <= 0:
                     continue
-                doc = json.loads(rows[0].get("data", "{}"))
-                # Confirm = increase picked, recalc balance
-                # on_hand stays unchanged — only DO post reduces item stock
                 cur_on_hand = self._to_num(doc.get('on_hand', 0))
                 cur_picked = self._to_num(doc.get('picked', 0))
-                doc['picked'] = cur_picked + pick_qty
-                doc['balance'] = cur_on_hand - (cur_picked + pick_qty)
-                actual = pick_qty
+                cur_alloc = self._to_num(doc.get('allocated', 0))
+                doc['picked'] = cur_picked + actual
+                doc['balance'] = max(0.0, balance - actual)
+                doc['available'] = max(
+                    0.0, cur_on_hand - doc['picked'] - cur_alloc)
                 self.db.execute(
                     'UPDATE "warehouse_storage" SET data=? WHERE rowid=?',
                     (json.dumps(doc), storage_rowid))
+                self._notify_write("warehouse_storage", storage_rowid, doc)
                 updated += 1
             except Exception as e:
                 if isinstance(e, _ConnLost):
@@ -2234,9 +2562,12 @@ class ScriptExecutor:
             # Reduce used_cbm on wh_locations
             if loc_id:
                 cbm_per = item_cbm.get(part_no, 0.10)
-                pick_packs = self._display_qty(actual, pl.get('uom'),
-                                               pl.get('pack_uom'),
-                                               pl.get('pack_qty'))
+                pick_packs = self._display_qty(
+                    actual, pl.get('uom'),
+                    self._effective_pack_uom(
+                        pl.get('uom'), pl.get('pack_uom'),
+                        pl.get('base_uom'), pl.get('pack_qty')),
+                    pl.get('pack_qty'))
                 pick_cbm = round(pick_packs * cbm_per, 4)
                 db_key = f"{wh_id}:{loc_id}"
                 try:
@@ -2263,7 +2594,8 @@ class ScriptExecutor:
         if not part_no:
             return 0
         try:
-            rows = self.db.query('SELECT rowid, data FROM "item_card"')
+            rows = self._query_field_eq("item_card", "part_no",
+                                        str(part_no))
             best_rowid = -1
             best_balance = 0.0
             for row in rows:
@@ -2277,6 +2609,16 @@ class ScriptExecutor:
         except Exception as e:
             self._log_err(e, f"CARDBALANCE {part_no}")
             return 0
+
+    def _notify_write(self, table, rowid, doc=None, deleted=False):
+        """Tell the runner that a doc row changed (cache refresh)."""
+        hook = getattr(self, "write_hook", None)
+        if hook is None or rowid is None:
+            return
+        try:
+            hook(table, rowid, doc, deleted)
+        except Exception:
+            pass
 
     def _log_err(self, exc, context=""):
         """Log exception to errors.log (best-effort)."""

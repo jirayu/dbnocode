@@ -171,6 +171,9 @@ class CompactDSLParser:
         {"label": "Business Settings", "action": "business_settings"},
         {"label": "B2B InBox",         "action": "b2b_inbox"},
         {"label": "B2B OutBox",        "action": "b2b_outbox"},
+        {"label": "Backup to CSV",     "action": "backup_export"},
+        {"label": "Restore from CSV",  "action": "backup_import"},
+        {"label": "Thai Descriptions", "action": "thai_translations"},
         {"label": "Reset All Data",    "action": "reset_data"},
     ]
 
@@ -178,19 +181,39 @@ class CompactDSLParser:
         "business_settings": {"type": "settings"},
         "b2b_inbox":         {"type": "b2b_inbox"},
         "b2b_outbox":        {"type": "b2b_outbox"},
+        "backup_export":     {"type": "backup_export"},
+        "backup_import":     {"type": "backup_import"},
+        "thai_translations": {"type": "thai_translations"},
         "reset_data":        {"type": "reset"},
     }
 
     def _inject_system_menu(self):
-        """Ensure system menu items exist in every project."""
+        """Ensure system menu items exist in, and are visible from, every
+        project's main menu.
+
+        Only two surfaces are ever rendered by the runner: a layout's own
+        ``center_menu`` and a layout's own ``top_menus`` pulldown bar. The
+        parser's app-level ``top_menus`` is never read at runtime, so items
+        placed there are invisible (that is how Export/Import Backup went
+        missing in center-menu apps). Injection now targets a rendered
+        surface only.
+        """
         # Register actions
         for name, act_def in self._SYSTEM_ACTIONS.items():
             if name not in self.app["actions"]:
                 self.app["actions"][name] = act_def
 
-        # Collect system items not already in any menu
-        existing_actions = set()
         main_layout = self.app["layouts"].get("main_menu")
+        if main_layout is None:
+            # No main_menu: the runner starts on the first layout. Only treat
+            # it as a menu target when it actually is one.
+            first = next(iter(self.app["layouts"].values()), None)
+            if first and (first.get("center_menu") is not None
+                          or first.get("top_menus")):
+                main_layout = first
+
+        # Collect system items already present on a rendered surface
+        existing_actions = set()
         if main_layout:
             for item in (main_layout.get("center_menu") or []):
                 existing_actions.add(item.get("action", ""))
@@ -205,34 +228,80 @@ class CompactDSLParser:
             return
 
         if main_layout:
-            top_menus = main_layout.get("top_menus") or self.app.get("top_menus")
+            top_menus = main_layout.get("top_menus")
             if top_menus:
-                # Pulldown style — append System group to top bar only
-                sys_pd = {"label": "System", "items": [dict(i) for i in missing]}
-                top_menus.append(sys_pd)
-                self.app["top_menus"] = top_menus
-            else:
-                # Center/mainmenu style — append System section to center_menu
-                center = main_layout.get("center_menu")
-                if center is None:
-                    center = []
-                    main_layout["center_menu"] = center
-                center.append({"label": "System", "section": True})
+                # Pulldown/hybrid menu: add the items to the System group or
+                # create one at the end of the bar.
+                for pd in top_menus:
+                    if str(pd.get("label", "")).strip().lower() == "system":
+                        pd.setdefault("items", []).extend(
+                            dict(item) for item in missing)
+                        return
+                top_menus.append({"label": "System",
+                                  "items": [dict(i) for i in missing]})
+                return
+            # Center-menu app: append after the last system action, or add a
+            # "System" section when the project has none yet.
+            center = main_layout.get("center_menu")
+            if center is None:
+                center = []
+                main_layout["center_menu"] = center
+            sys_actions = {"business_settings", "b2b_inbox",
+                           "b2b_outbox", "backup_export",
+                           "backup_import", "thai_translations",
+                           "reset_data"}
+            last_sys = None
+            for idx, item in enumerate(center):
+                if item.get("action") in sys_actions:
+                    last_sys = idx
+            if last_sys is not None:
+                insert_at = last_sys + 1
                 for item in missing:
-                    center.append(dict(item))
-        else:
-            # No menu at all — create default system menu
-            self.app["actions"]["exit_app"] = {"type": "exit"}
-            self.app["actions"]["goto_main"] = {"type": "goto", "target": "main_menu"}
-            items = [dict(i) for i in self._SYSTEM_ITEMS]
-            items.append({"label": "Exit", "action": "exit_app"})
-            layout = {
-                "title": "System Menu",
-                "position": {"y": 0, "x": 0, "width": 80, "height": 24},
-                "border": 1, "fields": {}, "buttons": {},
-                "center_menu": items,
-            }
-            self.app["layouts"]["main_menu"] = layout
+                    center.insert(insert_at, dict(item))
+                    insert_at += 1
+            else:
+                # Append inside an existing "System" section when the project
+                # already declares one (avoids a second System header); else
+                # add the section at the end.
+                start = None
+                for idx, item in enumerate(center):
+                    if (item.get("section")
+                            and str(item.get("label", "")).strip().lower()
+                            == "system"):
+                        start = idx
+                if start is not None:
+                    end = len(center)
+                    for idx in range(start + 1, len(center)):
+                        if center[idx].get("section"):
+                            end = idx
+                            break
+                    # Keep Exit (and a separator before it) at the bottom of
+                    # the System block.
+                    while end > start + 1 and (
+                            center[end - 1].get("separator")
+                            or center[end - 1].get("action") == "exit_app"):
+                        end -= 1
+                    for offset, item in enumerate(missing):
+                        center.insert(end + offset, dict(item))
+                else:
+                    center.append({"label": "System", "section": True})
+                    center.extend(dict(item) for item in missing)
+            return
+
+        # No menu layout at all — build a default system menu and make it the
+        # app's start layout so the items are reachable.
+        self.app["actions"]["exit_app"] = {"type": "exit"}
+        self.app["actions"]["goto_main"] = {"type": "goto",
+                                            "target": "main_menu"}
+        items = [dict(i) for i in self._SYSTEM_ITEMS]
+        items.append({"label": "Exit", "action": "exit_app"})
+        layout = {
+            "title": "System Menu",
+            "position": {"y": 0, "x": 0, "width": 80, "height": 24},
+            "border": 1, "fields": {}, "buttons": {},
+            "center_menu": items,
+        }
+        self.app["layouts"]["main_menu"] = layout
 
     # ── FORM block ──────────────────────────────────────────────
 
@@ -1409,15 +1478,30 @@ class CompactDSLParser:
         return field
 
     def _parse_report_col(self, line: str) -> dict:
-        """Parse report column: id | Label | width | flags."""
+        """Parse report column: id | Label | width | flags.
+
+        A trailing '*' on the id (vendor_name*) or the label marks the
+        column as Thai: at print time the renderer resolves the Thai text
+        from the print description table (thai_name, keyed by the cell's
+        English text); when nothing resolves, the original value prints
+        unchanged.
+        """
         parts = [p.strip() for p in line.split("|")]
         if not parts or not parts[0]:
             return None
         cid = parts[0]
+        thai = cid.endswith("*")
+        if thai:
+            cid = cid[:-1]
         col = {"id": cid, "type": "STRING", "label": cid,
-               "width": 12, "sum": False, "formula": None}
+               "width": 12, "sum": False, "formula": None, "thai": thai}
         if len(parts) > 1 and parts[1]:
-            col["label"] = parts[1]
+            label = parts[1]
+            if label.endswith("*"):
+                thai = True
+                label = label[:-1]
+            col["label"] = label
+            col["thai"] = thai
         if len(parts) > 2 and parts[2]:
             try:
                 col["width"] = int(parts[2])
@@ -1505,8 +1589,8 @@ class CompactDSLParser:
 
     # ── RESET block ────────────────────────────────────────────
     def _parse_reset(self):
-        """Parse RESET block with CLEAR and UPDATE directives."""
-        reset_def = {"clears": [], "updates": []}
+        """Parse RESET block with CLEAR, UPDATE and KEEP directives."""
+        reset_def = {"clears": [], "updates": [], "keeps": []}
         while self._peek():
             up = self._peek().strip().upper()
             if up == "END RESET":
@@ -1517,6 +1601,9 @@ class CompactDSLParser:
             if up.startswith("CLEAR "):
                 tables = [t.strip() for t in line[6:].split(",")]
                 reset_def["clears"].extend(tables)
+            elif up.startswith("KEEP "):
+                tables = [t.strip() for t in line[5:].split(",")]
+                reset_def["keeps"].extend(tables)
             elif up.startswith("UPDATE "):
                 m = re.match(r'^UPDATE\s+(\w+)\s+SET\s+(.+)', line, re.I)
                 if m:

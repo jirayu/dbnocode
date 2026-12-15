@@ -27,6 +27,8 @@ PAGE_KEYS = {
         ("Enter", "Edit", True),
         ("F3", "New", True),
         ("Ctrl+D/Del", "Delete", True),
+        ("F2", "View", False),       # shown when the grid declares LISTVIEWs
+        ("/", "Search", False),      # local free-text search
         ("F7", "Filter", True),
         ("F8", "Columns", True),
         ("F9", "Theme", True),

@@ -331,5 +331,6 @@ END
 
 RESET
   CLEAR so, so_line, wo, wo_line, delivery, do_line
+  KEEP item, product, customer, vendor, warehouse, business_settings, thai_name, thai_memo, thai_phrase, b2b_inbox, b2b_outbox
   UPDATE product SET on_hand = 0, reserved = 0, available = 0
 END RESET

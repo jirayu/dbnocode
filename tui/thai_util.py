@@ -103,6 +103,66 @@ def init_thai_locale():
     return None
 
 
+def normalize_wch(k):
+    """Normalize a get_wch() result to the int key codes the getch()-era
+    branches expect. Printable characters (ASCII or Thai) pass through as
+    1-char strings; control characters map to their getch() codes, so a
+    loop only needs to add an `isinstance(key, str)` branch to accept
+    Unicode input."""
+    if isinstance(k, int):
+        return k
+    if len(k) > 1:  # defensive: never expect multi-codepoint reads
+        k = k[0]
+    if k in ("\r", "\n"):
+        return 13
+    if k == "\x1b":
+        return 27
+    if k in ("\x7f", "\b"):
+        return 127
+    if k == "\t":
+        return 9
+    if ord(k) < 32:
+        return ord(k)
+    return k
+
+
+def is_unicode_char(k):
+    """True when normalized key k is a printable non-ASCII character (Thai
+    and other Unicode). These keys can neither be typed into curses fields
+    (PDCurses renders combining marks as separate cells) nor drawn safely,
+    so every input loop routes them to the native Tk Thai editor
+    (tui/thai_tk.py) — the only place Thai is displayed."""
+    return isinstance(k, str) and len(k) == 1 and ord(k) > 126
+
+
+def drain_thai_ahead(win):
+    """Drain keys already queued while the Tk editor was opening; the
+    printable non-ASCII ones are returned so a fast Thai typist doesn't
+    lose characters typed before the window appeared. Everything else is
+    discarded."""
+    try:
+        win.nodelay(True)
+    except Exception:
+        return ""
+    extra = []
+    try:
+        while True:
+            k = win.get_wch()
+            if k == -1:
+                break
+            k = normalize_wch(k)
+            if is_unicode_char(k):
+                extra.append(k)
+    except Exception:
+        pass
+    finally:
+        try:
+            win.nodelay(False)
+        except Exception:
+            pass
+    return "".join(extra)
+
+
 def disp_width(s):
     """Display (column) width of a string, ignoring combining marks.
 

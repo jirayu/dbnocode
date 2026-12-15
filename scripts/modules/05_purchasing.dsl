@@ -46,6 +46,10 @@ FORM po TITLE "Purchase Order" COLS 2
   ENDSCRIPT
   SCRIPT void
     FOREACH line IN lines
+      FETCH po_ln FROM po_line WHERE part_no = line.part_no AND _parent_rowid = id
+      IF po_ln.received_qty > 0
+        FAIL "Cannot void PO: goods already received for " + line.part_no
+      END
       FETCH item FROM item WHERE part_no = line.part_no
       SET _po_qty = BASEQTY(line.order_qty, line.uom, line.pack_uom, line.pack_qty)
       UPDATE item SET on_order = item.on_order - _po_qty WHERE _rowid = item._rowid
@@ -116,6 +120,7 @@ FORM grn TITLE "Goods Receipt" COLS 2
         UPDATE po_line SET received_qty = po_ln.received_qty + line.received_qty WHERE _rowid = po_ln._rowid
       END
     END
+    OK "GRN posted: on_hand increased, PO on_order reduced. Next: ACTION 'Generate Put-Away' to place the stock in the warehouse."
   ENDSCRIPT
   SCRIPT void
     FOREACH line IN lines

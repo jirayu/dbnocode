@@ -14,7 +14,7 @@ class ValidationResult:
 ALLOWED_TYPES = {"STRING","INT","FLOAT","DATE","DATETIME","BOOL","ENUM","TIME","TIMESTAMP","UUID","JSON","EMAIL","PHONE","CURRENCY","PERCENTAGE","COLOR"}
 ALLOWED_COMMANDS = {"SET","CALC","LOAD","SAVE","DELETE","LOOKUP","SQL","IF","ELSE","ENDIF","FOR","NEXT","EXIT","RETURN","RAISE","SHOW","WARN","FOCUS","REFRESH","GOTO","RUN"}
 
-ALLOWED_ADAPTERS = {"sqlite", "postgres", "firebird"}
+ALLOWED_ADAPTERS = {"sqlite", "postgres", "firebird", "pyrodb", "pyrodb_mongo"}
 ALLOWED_HOTKEYS = {"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "ESC", "ENTER"}
 QUOTED_ID = r'"[a-zA-Z0-9_]+"'
 
@@ -217,7 +217,7 @@ def validate_app_definition(app: Dict[str, Any]) -> ValidationResult:
         error("MISSING_ADAPTER", "DATASOURCE metadata is missing an adapter")
     elif adapter not in ALLOWED_ADAPTERS:
         error("UNSUPPORTED_ADAPTER", f"Unsupported adapter '{adapter}'",
-              "Use sqlite, postgres, or firebird")
+              "Use sqlite, postgres, firebird, or pyrodb")
 
     forms = app.get("forms") or {}
     grids = app.get("grids") or {}

@@ -1,6 +1,7 @@
 import curses
 import json
 import os
+import re
 import sqlite3
 import sys
 from datetime import date
@@ -8,8 +9,94 @@ from typing import Dict, Any, List
 from tui import LayoutRenderer
 from tui.layout import eval_computed_formula
 from tui.themes import init_colors as _init_theme_colors
-from dsl_lib.adapters import SQLiteAdapter, PostgreSQLAdapter, RemoteSQLAdapter, FirebirdAdapter, FirebirdDocStoreAdapter
+try:
+    from tui.thai_util import (normalize_wch, is_unicode_char,
+                               init_thai_locale)
+except ImportError:  # direct-script execution
+    from thai_util import (normalize_wch, is_unicode_char, init_thai_locale)
+try:
+    from tui import thai_tk as _thai_tk
+except Exception:
+    try:
+        import thai_tk as _thai_tk
+    except Exception:
+        _thai_tk = None  # tkinter unavailable — Thai keys stay inert
+from dsl_lib.adapters import (SQLiteAdapter, PostgreSQLAdapter, RemoteSQLAdapter,
+                              FirebirdAdapter, FirebirdDocStoreAdapter,
+                              PyroDBAdapter, PyroDBMongoAdapter)
 from dsl_lib.script_engine import ScriptExecutor, ScriptError
+from dsl_lib import lookup_cache
+
+# PyroDB database names: same rule as the server (ASCII identifier, <= 64).
+_PYRODB_DB_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+# Master/configuration tables are never wiped by "Reset All Data". The RESET
+# block can add more with a KEEP line; these defaults cover the shipped app.
+DEFAULT_MASTER_TABLES = {
+    "item", "product", "customer", "vendor", "warehouse", "business_settings",
+    "thai_name", "thai_memo", "thai_phrase",
+    # Integration queues are system data, not test transactions; keep them
+    # unless the app explicitly puts them in CLEAR.
+    "b2b_inbox", "b2b_outbox",
+}
+
+
+def build_wipe_items(app: Dict[str, Any], db) -> List[tuple]:
+    """Build (label, operation) pairs for Reset All Data.
+
+    The DSL CLEAR/UPDATE lists are authoritative for tables the app knows
+    about. Live tables that are not in CLEAR, UPDATE or KEEP are appended, so
+    a newly added transaction table (e.g. pos_slip) is wiped without editing
+    the RESET block. Master tables, translation tables and internal tables
+    (leading underscore) are never appended.
+    """
+    reset_def = app.get("reset") or {}
+    items: List[tuple] = []
+    cleared, updated = set(), set()
+
+    if reset_def:
+        for table in reset_def.get("clears", []):
+            table = str(table).strip()
+            if not table or table in cleared:
+                continue
+            cleared.add(table)
+            label = table.replace("_", " ").title()
+            items.append((label, {"type": "clear", "table": table}))
+        for upd in reset_def.get("updates", []):
+            table = str(upd.get("table", "")).strip()
+            if not table:
+                continue
+            updated.add(table)
+            fields = ", ".join(f"{k}={v}" for k, v in upd.get("sets", {}).items())
+            label = f"Zero {table.replace('_', ' ').title()} ({fields})"
+            items.append((label, {"type": "update", "table": table,
+                                  "sets": upd.get("sets", {})}))
+
+        keeps = {str(t).strip() for t in reset_def.get("keeps", []) if str(t).strip()}
+        keeps |= DEFAULT_MASTER_TABLES
+        try:
+            live = db.get_table_names() if db is not None else []
+        except Exception:
+            live = []
+        for table in sorted(set(live)):
+            if (not table or table.startswith("_") or table.startswith("thai_")
+                    or table in keeps or table in cleared or table in updated):
+                continue
+            cleared.add(table)
+            label = table.replace("_", " ").title()
+            items.append((label, {"type": "clear", "table": table}))
+        return items
+
+    # Fallback: discover tables from forms/grids (legacy apps with no RESET).
+    tables = set()
+    for form_id in app.get("forms", {}):
+        tables.add(form_id.replace("_form", ""))
+    for grid_id in app.get("grids", {}):
+        tables.add(grid_id.replace("_grid", ""))
+    for table in sorted(tables):
+        label = table.replace("_", " ").title()
+        items.append((label, {"type": "clear", "table": table}))
+    return items
 
 
 class ScriptRunner:
@@ -28,6 +115,8 @@ class ScriptRunner:
         self._list_view_idx = {}  # grid_id -> current LISTVIEW index
         self._crud_list_pos = {}  # layout_name -> (row, scroll_offset)
         self.company_name = ""    # current company display name
+        self._lookup_cache_key = ""   # company identity for the lookup cache
+        self._lookup_lazy = set()      # big lookup tables not loaded yet
         self._lookups_dirty = False  # set True after save to trigger lookup reload
         self._tables_ensured = set()  # DB URLs/paths where tables already created
         # In-memory cache for ENTRY-mode grids: (form_id, rowid_or_None) -> grid row list.
@@ -158,6 +247,25 @@ class ScriptRunner:
                     db=active.get("database", ""),
                     user=active.get("user", "sysdba"),
                     pwd=active.get("password", "masterkey"))
+            elif active.get("adapter") == "pyrodb":
+                # PyroDB is itself the HTTP server: no dbnocode server.py hop.
+                self.db = PyroDBAdapter(
+                    active.get("db_url")
+                    or os.environ.get("PYRODB_URL", "http://127.0.0.1:8080"),
+                    active.get("db_name")
+                    or active.get("company")
+                    or "app",
+                    api_key=active.get("api_key", ""))
+            elif active.get("adapter") == "pyrodb_mongo":
+                # PyroDB via MongoDB wire protocol (port 27017).
+                self.db = PyroDBMongoAdapter(
+                    active.get("db_url")
+                    or os.environ.get("PYRODB_MONGO_URL",
+                                      "mongodb://127.0.0.1:27017"),
+                    active.get("db_name")
+                    or active.get("company")
+                    or "app",
+                    api_key=active.get("api_key", ""))
             elif db_url:
                 auth_token = (active.get("access_password", "")
                               or active.get("auth_token", ""))
@@ -227,6 +335,17 @@ class ScriptRunner:
                     db=os.environ.get("DB_NAME", ""),
                     user=os.environ.get("DB_USER", "sysdba"),
                     pwd=os.environ.get("DB_PASS", "masterkey")
+                )
+            elif adapter == "pyrodb":
+                self.db = PyroDBAdapter(
+                    os.environ.get("PYRODB_URL", "http://127.0.0.1:8080"),
+                    os.environ.get("PYRODB_DB", ds.get("name", "app"))
+                )
+            elif adapter == "pyrodb_mongo":
+                self.db = PyroDBMongoAdapter(
+                    os.environ.get("PYRODB_MONGO_URL",
+                                   "mongodb://127.0.0.1:27017"),
+                    os.environ.get("PYRODB_DB", ds.get("name", "app"))
                 )
         else:
             self.db = SQLiteAdapter(self._default_local_db())
@@ -322,7 +441,8 @@ class ScriptRunner:
         return act_def.get("type") in {"switch", "exit", "excel_import"}
 
     def _prompt_text(self, stdscr, title: str, label: str,
-                     initial: str = "") -> str | None:
+                     initial: str = "",
+                     hint: str = " Enter/F10 = OK    ESC = Cancel ") -> str | None:
         """Prompt for one arbitrary-length line inside a curses dialog."""
         max_y, max_x = stdscr.getmaxyx()
         height = 7
@@ -350,7 +470,7 @@ class ScriptRunner:
                     visible = buffer[offset:offset + input_width]
                     win.addstr(3, 2, visible.ljust(input_width), curses.A_REVERSE)
                     win.addstr(height - 1, 2,
-                               " Enter/F10=Import  ESC=Cancel "[:width - 4],
+                               hint[:width - 4],
                                curses.A_DIM)
                     win.move(3, 2 + min(cursor - offset, input_width - 1))
                 except curses.error:
@@ -458,6 +578,386 @@ class ScriptRunner:
         except Exception as exc:
             self._show_multiline_popup(
                 stdscr, "Excel Import Failed", str(exc))
+
+    def _thai_pairs(self, cap=600):
+        """Print descriptions (tui/thai_name.py) as [(english, thai)] for
+        the Tk Thai dialog — defined once, keyed by the English text."""
+        try:
+            from tui import thai_name as _tn
+        except ImportError:
+            try:
+                from thai_name import thai_name as _tn  # frozen EXE path
+            except ImportError:
+                return None
+        if self.db is None:
+            return None
+        try:
+            all_names = _tn.get_all(self.db)
+        except Exception:
+            return None
+        pairs = [(str(k), str(v)) for k, v in (all_names or {}).items()
+                 if k and v and str(k) != str(v)]
+        return pairs[:cap]
+
+    def _open_thai_descriptions(self, stdscr):
+        """System -> Thai Descriptions: manage the PRINT DESCRIPTION store
+        (tui/thai_name.py: english description -> equivalent Thai
+        description). The curses UI cannot display or accept Thai, so this
+        is not language translation — it is the equivalent description used
+        only when printing (PDF forms, report columns marked '*') and in
+        the Tk Thai dialog. Define a description once and it applies
+        everywhere that English text appears. Thai is never rendered in
+        this curses list; Enter views/edits it in the Tk dialog."""
+        try:
+            from tui import thai_name as _tn
+        except ImportError:
+            try:
+                from thai_name import thai_name as _tn  # frozen EXE path
+            except ImportError:
+                _tn = None
+        if _tn is None:
+            self._show_popup(stdscr, "Thai description store unavailable")
+            return
+        if not self.db:
+            self._show_multiline_popup(
+                stdscr, "Thai Descriptions",
+                "No database is connected.\n\n"
+                "Use Switch Company to select a working database first.")
+            return
+        try:
+            from tui import thai_tk as _tk_mod
+        except ImportError:
+            _tk_mod = None
+
+        def _pairs():
+            try:
+                data = _tn.get_all(self.db)
+            except Exception:
+                data = {}
+            return sorted((str(k), str(v)) for k, v in (data or {}).items()
+                          if k and v)
+
+        filter_txt = ""
+        sel = 0
+        top = 0
+        while True:
+            items = [(k, v) for k, v in _pairs()
+                     if not filter_txt or filter_txt.lower() in k.lower()]
+            sel = min(sel, max(0, len(items) - 1))
+            max_y, max_x = stdscr.getmaxyx()
+            vis = max(1, max_y - 7)
+            if top > sel:
+                top = sel
+            if top > len(items) - vis:
+                top = max(0, len(items) - vis)
+            stdscr.erase()
+            try:
+                stdscr.addstr(0, 0, " " * max_x,
+                              curses.A_REVERSE | curses.A_BOLD)
+                stdscr.addstr(0, 1, " Thai Descriptions ",
+                              curses.A_REVERSE | curses.A_BOLD)
+                stdscr.addstr(
+                    1, 0, f"  {len(items)} description(s). Type to filter. "
+                    "Enter = edit Thai, Del = delete, A = add, Esc = back.")
+                fline = f"Filter: {filter_txt}" if filter_txt \
+                    else "Filter: (type to search)"
+                stdscr.addstr(2, 2, fline[:max_x - 4], curses.A_BOLD)
+            except curses.error:
+                pass
+            for off, (orig, _thai) in enumerate(items[top:top + vis]):
+                marker = f"  [{len(_thai)} chars]"
+                attr = curses.A_REVERSE if top + off == sel else curses.A_NORMAL
+                try:
+                    stdscr.addstr(3 + off, 2,
+                                  f"{top + off + 1}. {orig}{marker}"
+                                  [:max_x - 4], attr)
+                except curses.error:
+                    pass
+            hint = "Enter:edit  Del:delete  A:add  Esc:back"
+            try:
+                stdscr.addstr(max_y - 1, max(2, max_x - len(hint) - 2),
+                              hint, curses.A_DIM)
+            except curses.error:
+                pass
+            stdscr.refresh()
+            key = stdscr.getch()
+            if key in (curses.KEY_UP, curses.KEY_LEFT) and sel > 0:
+                sel -= 1
+            elif key in (curses.KEY_DOWN, curses.KEY_RIGHT) \
+                    and sel < len(items) - 1:
+                sel += 1
+            elif key == curses.KEY_PPAGE:
+                sel = max(0, sel - vis)
+            elif key == curses.KEY_NPAGE:
+                sel = min(len(items) - 1, sel + vis)
+            elif key == 27:
+                stdscr.touchwin()
+                stdscr.refresh()
+                return
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                filter_txt = filter_txt[:-1]
+                sel = 0
+                top = 0
+            elif key in (10, 13, curses.KEY_ENTER, curses.PADENTER):
+                if not items:
+                    continue
+                orig, thai = items[sel]
+                if _tk_mod is None:
+                    self._show_popup(stdscr,
+                                     "tkinter unavailable — cannot edit Thai")
+                    continue
+                new_thai = _tk_mod.ask_text(
+                    label=f"Thai for: {orig}",
+                    initial=thai, pairs=self._thai_pairs())
+                if new_thai is None:
+                    continue
+                new_thai = str(new_thai).strip()
+                if not new_thai:
+                    if self._confirm_action(
+                            stdscr, f"Delete the Thai description for "
+                            f"{orig}?", title="Thai Descriptions"):
+                        _tn.delete_name(self.db, orig)
+                elif new_thai != orig:
+                    _tn.put_name(self.db, orig, new_thai, "manual")
+            elif key == curses.KEY_DC or key in (ord('d'), ord('D')):
+                if not items:
+                    continue
+                orig, _thai = items[sel]
+                if self._confirm_action(
+                        stdscr,
+                        f"Delete the Thai description for {orig}?",
+                        title="Thai Descriptions"):
+                    _tn.delete_name(self.db, orig)
+            elif key in (ord('a'), ord('A')):
+                if _tk_mod is None:
+                    self._show_popup(stdscr,
+                                     "tkinter unavailable — cannot edit Thai")
+                    continue
+                orig = self._prompt_text(
+                    stdscr, "Add Thai Description",
+                    "English description (as printed on documents):")
+                if not orig or not orig.strip():
+                    continue
+                orig = orig.strip()
+                existing = ""
+                try:
+                    existing = _tn.get_name(self.db, orig)
+                except Exception:
+                    existing = ""
+                thai = _tk_mod.ask_text(
+                    label=f"Thai for: {orig}",
+                    initial=existing, pairs=self._thai_pairs())
+                if thai is not None:
+                    thai = str(thai).strip()
+                    if thai and thai != orig:
+                        _tn.put_name(self.db, orig, thai, "manual")
+            elif 32 <= key < 127:
+                filter_txt += chr(key)
+                sel = 0
+                top = 0
+
+    def _open_backup_transfer(self, stdscr, mode: str):
+        """Backup/restore a full database as one CSV per table
+        (System -> Backup to CSV / Restore from CSV). Includes the Thai stores
+        (thai_memo / thai_phrase / thai_name tables + side-file mirrors)."""
+        if not self.db:
+            self._show_multiline_popup(
+                stdscr, "Backup to CSV",
+                "No database is connected.\n\n"
+                "Use Switch Company to select a working database first.")
+            return
+        is_export = str(mode).lower() != "import"
+        title = "Backup to CSV" if is_export else "Restore from CSV"
+        default_dir = os.path.join(os.getcwd(), "csv_backup")
+        folder = self._prompt_text(
+            stdscr,
+            title,
+            "CSV folder:",
+            initial=default_dir,
+            hint=" Enter/F10 = Use this folder    ESC = Cancel ")
+        if not folder:
+            # Never leave the user staring at an unchanged menu: say why the
+            # screen closed. (This is what made F4-era "nothing happened"
+            # reports so hard to diagnose.)
+            self._show_multiline_popup(
+                stdscr, title,
+                "Cancelled — nothing was written.\n\n"
+                "Tip: press Enter at the folder prompt to accept the shown "
+                f"path ({default_dir}).")
+            return
+        if not is_export:
+            if not self._confirm_action(
+                    stdscr,
+                    "Restore this backup into the current database?\n"
+                    "Backup rows are merged in by rowid — rows already in "
+                    "the database are overwritten by the backup copy.",
+                    title="Restore from CSV"):
+                self._show_multiline_popup(
+                    stdscr, title, "Cancelled — the database was not changed.")
+                return
+        try:
+            import threading
+            import time as _time
+            from dsl_lib.backup_transfer import export_tables, import_tables
+
+            mode_word = "Backup" if is_export else "Restore"
+            cancel_event = threading.Event()
+            state = {"phase": "", "table": "", "index": 0, "total": 0,
+                     "rows": 0, "rows_in_table": 0, "skipped": 0,
+                     "warnings": 0, "message": "",
+                     "start": _time.monotonic(), "cancelling": False}
+
+            def _apply(event):
+                phase = event.get("phase")
+                state["phase"] = phase
+                if phase == "start":
+                    state["total"] = (event.get("tables")
+                                      or event.get("files") or 0)
+                elif phase == "table_start":
+                    state["table"] = event.get("table", "")
+                    state["index"] += 1
+                    state["rows_in_table"] = 0
+                elif phase == "rows":
+                    state["rows_in_table"] = int(event.get("rows") or 0)
+                elif phase == "table_done":
+                    state["rows"] += int(event.get("rows") or 0)
+                    state["rows_in_table"] = 0
+                    state["skipped"] += int(event.get("skipped") or 0)
+                    if event.get("warnings"):
+                        state["warnings"] += len(event["warnings"] or [])
+                elif phase == "warning":
+                    state["warnings"] += 1
+                    state["message"] = (f"warning: {event.get('table', '')}"
+                                        f" {event.get('message', '')}")
+                elif phase == "error":
+                    state["message"] = (f"ERROR {event.get('table', '')}: "
+                                        f"{event.get('message', '')}")
+                elif phase == "cancelled":
+                    state["message"] = "Cancelled - finishing up..."
+
+            progress_win = [None]
+
+            def _draw_progress():
+                try:
+                    max_y, max_x = stdscr.getmaxyx()
+                except curses.error:
+                    return False
+                if max_y < 9 or max_x < 40:
+                    return False
+                width = min(74, max_x - 4)
+                height = 9
+                y = max(0, (max_y - height) // 2)
+                x = max(0, (max_x - width) // 2)
+                elapsed = int(_time.monotonic() - state["start"])
+                total = state["total"] or 0
+                done = min(state["index"], total) if total else 0
+                pct = int(100 * done / total) if total else 0
+                bar_w = max(10, width - 16)
+                filled = int(bar_w * pct / 100)
+                bar = "#" * filled + "-" * (bar_w - filled)
+                rows = state["rows"] + state["rows_in_table"]
+                try:
+                    win = progress_win[0]
+                    if win is None:
+                        win = curses.newwin(height, width, y, x)
+                        progress_win[0] = win
+                    win.erase()
+                    win.border()
+                    title = (f" {mode_word} to CSV " if is_export
+                             else " Restore from CSV ")
+                    win.addstr(0, 2, title[:width - 4], curses.A_BOLD)
+                    win.addstr(1, 2,
+                               f"Folder: {os.path.expanduser(str(folder))}"
+                               [:width - 4], curses.A_DIM)
+                    table_line = (f"Table {state['index']}/{total}: "
+                                  f"{state['table']}" if total
+                                  else "Preparing...")
+                    win.addstr(3, 2, table_line[:width - 4])
+                    counter = (f"Rows: {rows:,}"
+                               f"   skipped: {state['skipped']}"
+                               f"   warnings: {state['warnings']}"
+                               f"   elapsed: {elapsed // 60:02d}:"
+                               f"{elapsed % 60:02d}")
+                    win.addstr(4, 2, counter[:width - 4], curses.A_DIM)
+                    win.addstr(5, 2, f"[{bar}] {pct:3d}%", curses.A_BOLD)
+                    note = state["message"] or (
+                        "Cancelling..." if state["cancelling"]
+                        else "ESC = Cancel")
+                    win.addstr(7, 2, note[:width - 4], curses.A_DIM)
+                    win.refresh()
+                except curses.error:
+                    pass
+                return True
+
+            def _on_progress(event):
+                _apply(event)
+                _draw_progress()
+                try:
+                    key = stdscr.getch()
+                except curses.error:
+                    key = -1
+                if key in (27, ord('q'), ord('Q')) and not state["cancelling"]:
+                    state["cancelling"] = True
+                    state["message"] = ("Cancelling - stopping after "
+                                        "this table...")
+                    cancel_event.set()
+
+            stdscr.nodelay(True)
+            _draw_progress()
+            try:
+                fn = export_tables if is_export else import_tables
+                report = fn(self.db, folder, progress=_on_progress,
+                            cancel_event=cancel_event)
+                if (not is_export
+                        and not getattr(report, "cancelled", False)):
+                    self._drop_lookup_cache_after_bulk_write()
+                _draw_progress()
+            finally:
+                stdscr.nodelay(False)
+                if progress_win[0] is not None:
+                    try:
+                        progress_win[0].erase()
+                        progress_win[0].refresh()
+                        _del = getattr(progress_win[0], "delwin", None)
+                        if _del:
+                            _del()
+                        stdscr.touchwin()
+                        stdscr.refresh()
+                    except curses.error:
+                        pass
+                    progress_win[0] = None
+
+            lines = [
+                ("Exported " if is_export else "Imported ")
+                + report.summary(),
+                "",
+                "Folder: " + os.path.expanduser(str(folder)),
+            ]
+            if getattr(report, "cancelled", False):
+                lines.insert(0, "Cancelled early — tables/files already "
+                                "written were kept.\n")
+            files = report.files
+            if files:
+                lines.append("")
+                lines.append("Files:")
+                shown = files if len(files) <= 12 else files[:12] + [
+                    f"... and {len(files) - 12} more"]
+                lines.extend(f"  {name}" for name in shown)
+            for group, heading in ((report.errors, "Errors"),
+                                   (report.warnings, "Warnings")):
+                if group:
+                    lines.append("")
+                    lines.append(f"{heading}:")
+                    shown = group if len(group) <= 12 else group[:12] + [
+                        f"... and {len(group) - 12} more"]
+                    lines.extend(f"  {msg}" for msg in shown)
+            self._show_multiline_popup(
+                stdscr,
+                "Backup Complete" if is_export else "Backup Restored",
+                "\n".join(lines))
+        except Exception as exc:
+            self._show_multiline_popup(
+                stdscr, "Backup Failed", str(exc))
 
     def _delete_imported_excel(self, stdscr):
         """Screen to remove a registered Excel import and its data."""
@@ -653,13 +1153,124 @@ class ScriptRunner:
         return "remote_connections.json"
 
     def _load_companies(self) -> list:
-        """Load company profiles from JSON file."""
+        """Load company profiles from JSON file.
+
+        Falls back to nocoder-style ``settings.json`` (``db_profiles`` array)
+        when the native ``remote_connections.json`` does not exist.
+        """
         path = self._companies_path()
         try:
             with open(path, encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+        # Fallback: nocoder settings.json
+        return self._load_nocoder_settings()
+
+    def _load_nocoder_settings(self) -> list:
+        """Load company profiles from nocoder-style ``settings.json``.
+
+        Nocoder stores profiles under ``db_profiles`` with keys like
+        ``db_backend``, ``db_host``, ``db_port``, ``db_transport``.
+        The active profile is identified by ``db_active_profile_id``.
+        """
+        try:
+            with open("settings.json", encoding="utf-8") as f:
+                data = json.load(f)
         except (FileNotFoundError, json.JSONDecodeError):
             return []
+        profiles = data.get("db_profiles")
+        if not isinstance(profiles, list):
+            return []
+        active_id = data.get("db_active_profile_id", "")
+        server_url = data.get("server_url", "")
+        companies = []
+        for prof in profiles:
+            if not isinstance(prof, dict):
+                continue
+            company = self._normalize_nocoder_profile(prof, server_url)
+            if company.get("_nocoder_id") == active_id:
+                company["active"] = True
+            companies.append(company)
+        return companies
+
+    @staticmethod
+    def _normalize_nocoder_profile(prof: dict, server_url: str = "") -> dict:
+        """Convert a nocoder-style profile to dbnocode's company dict format.
+
+        Nocoder keys → dbnocode keys::
+
+            db_backend + db_transport  →  adapter
+            db_host + db_port          →  db_url  (or host/port for firebird)
+            db_name                    →  db_name / database
+            db_user / db_password      →  user / password
+            db_charset                 →  charset
+            company                    →  company
+        """
+        backend = str(prof.get("db_backend", "")).strip().lower()
+        transport = str(prof.get("db_transport", "")).strip().lower()
+        host = str(prof.get("db_host", "127.0.0.1")).strip() or "127.0.0.1"
+        port = prof.get("db_port", "")
+        db_name = str(prof.get("db_name", "")).strip()
+        user = str(prof.get("db_user", "")).strip()
+        password = str(prof.get("db_password", "")).strip()
+        charset = str(prof.get("db_charset", "")).strip()
+        company_name = str(prof.get("company", "")).strip() or db_name
+
+        result: Dict[str, Any] = {
+            "company": company_name,
+            "_nocoder_id": prof.get("id", ""),
+        }
+        if prof.get("warehouse"):
+            result["warehouse"] = prof["warehouse"]
+
+        if backend == "pyrodb":
+            if transport == "mongo":
+                result["adapter"] = "pyrodb_mongo"
+                port = int(port or 27017)
+                result["db_url"] = f"mongodb://{host}:{port}"
+            else:
+                result["adapter"] = "pyrodb"
+                port = int(port or 8087)
+                result["db_url"] = f"http://{host}:{port}"
+            result["db_name"] = db_name or "app"
+            if password:
+                result["api_key"] = password
+        elif backend == "firebird":
+            result["adapter"] = "firebird"
+            result["host"] = host
+            result["port"] = int(port or 3050)
+            result["database"] = db_name
+            result["user"] = user or "SYSDBA"
+            result["password"] = password or "masterkey"
+            if charset:
+                result["charset"] = charset
+        elif backend in ("postgresql", "postgres"):
+            result["adapter"] = "postgres"
+            result["host"] = host
+            result["port"] = int(port or 5432)
+            result["database"] = db_name
+            result["user"] = user or "postgres"
+            result["password"] = password
+        elif backend == "rethinkdb":
+            # Nocoder's rethinkdb goes through a server; map to remote
+            # adapter using the top-level server_url (WebSocket).
+            if server_url:
+                result["db_url"] = server_url.replace(
+                    "http://", "ws://").replace("https://", "wss://")
+            else:
+                ws_port = int(port or 28015)
+                result["db_url"] = f"ws://{host}:{ws_port}"
+            if password:
+                result["access_password"] = password
+            result["db_name"] = db_name
+        else:
+            # Unknown backend — store as-is, let the existing logic handle it
+            result["db_name"] = db_name
+
+        return result
 
     def _save_companies(self, companies: list):
         """Save company profiles to JSON file."""
@@ -688,6 +1299,7 @@ class ScriptRunner:
         active = next((c for c in companies if c.get("active")), None)
         if active:
             self.company_name = active.get("company", "")
+            self._lookup_cache_key = self._company_cache_key(active)
 
     def _set_active_company(self, companies: list, selected_index: int):
         """Persist the last successfully connected company as active."""
@@ -707,6 +1319,7 @@ class ScriptRunner:
         """
         if isinstance(company, str):
             company = {"db_file": company}
+        self._lookup_cache_key = self._company_cache_key(company)
         if self.db:
             try:
                 self.db.disconnect()
@@ -730,6 +1343,25 @@ class ScriptRunner:
                 db=company.get("database", ""),
                 user=company.get("user", "sysdba"),
                 pwd=company.get("password", "masterkey"))
+        elif company.get("adapter") == "pyrodb":
+            # PyroDB-Go is its own HTTP server: no server.py / Hrana hop.
+            self.db = PyroDBAdapter(
+                company.get("db_url")
+                or os.environ.get("PYRODB_URL", "http://127.0.0.1:8080"),
+                company.get("db_name")
+                or company.get("company")
+                or "app",
+                api_key=company.get("api_key", ""))
+        elif company.get("adapter") == "pyrodb_mongo":
+            # PyroDB-Go via MongoDB wire protocol.
+            self.db = PyroDBMongoAdapter(
+                company.get("db_url")
+                or os.environ.get("PYRODB_MONGO_URL",
+                                  "mongodb://127.0.0.1:27017"),
+                company.get("db_name")
+                or company.get("company")
+                or "app",
+                api_key=company.get("api_key", ""))
         elif db_url:
             # Remote via WebSocket — works for both SQLite server and FBServer
             auth_token = (company.get("access_password", "")
@@ -764,6 +1396,15 @@ class ScriptRunner:
         self._entry_grid_cache.clear()  # in-memory entry data belongs to old DB
 
     @staticmethod
+    def _company_cache_key(company) -> str:
+        """Stable identity of a company profile for the lookup disk cache."""
+        if not isinstance(company, dict):
+            return ""
+        return "|".join(str(company.get(k) or "") for k in
+                        ("company", "adapter", "host", "port", "database",
+                         "db_url", "db_name", "db_file"))
+
+    @staticmethod
     def _probe_server(db_url: str) -> bool:
         """Quick TCP probe to check if a server is reachable."""
         if not db_url:
@@ -776,6 +1417,11 @@ class ScriptRunner:
             port = parsed.port or 8081
         elif db_url.startswith("fb://"):
             port = parsed.port or 3050
+        elif db_url.startswith(("http://", "https://")):
+            # PyroDB-Go (and any other HTTP backend) — default ports.
+            port = parsed.port or (443 if db_url.startswith("https") else 80)
+        elif db_url.startswith("mongodb://"):
+            port = parsed.port or 27017
         else:
             return False
         try:
@@ -791,6 +1437,100 @@ class ScriptRunner:
         from urllib.parse import urlparse
         parsed = urlparse(db_url)
         return parsed.port or 8081
+
+    @staticmethod
+    def _pyrodb_db_name(value, fallback: str = "app") -> str:
+        """Return a valid PyroDB database name for a company/label.
+
+        PyroDB requires ``[A-Za-z_][A-Za-z0-9_]{0,63}``; anything else is
+        slugified so "Pyro Shop" becomes ``pyro_shop``.
+        """
+        raw = str(value or "").strip()
+        if _PYRODB_DB_RE.match(raw):
+            return raw
+        slug = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_").lower()
+        if not slug:
+            slug = fallback
+        elif slug[0].isdigit():
+            slug = "db_" + slug
+        return slug[:64]
+
+    @staticmethod
+    def _pyrodb_company_from_fields(company: str, host: str, port: str,
+                                    db_name: str, api_key: str = "") -> dict:
+        """Build a PyroDB company profile from Add/Edit Company fields."""
+        host = (host or "localhost").strip()
+        port = str(port or "8087").strip()
+        if not port.isdigit():
+            raise ValueError("port must be a number")
+        db = ScriptRunner._pyrodb_db_name((db_name or company or "app").strip())
+        profile = {"company": company, "adapter": "pyrodb",
+                   "db_url": f"http://{host}:{port}", "db_name": db}
+        key = (api_key or "").strip()
+        if key:
+            profile["api_key"] = key
+        return profile
+
+    def _test_pyrodb_connection(self, host: str, port: str,
+                                db_name: str, api_key: str = "") -> str:
+        """Create (if missing) and connect a PyroDB database.
+
+        Returns a one-line status for the Add/Edit Company dialog. This is what
+        the F9 key calls, so a brand-new PyroDB database can be verified
+        before the company profile is saved.
+        """
+        db_name = self._pyrodb_db_name(db_name or "app")
+        try:
+            port_i = int(port or "8087")
+        except (TypeError, ValueError):
+            return f"FAILED: invalid port {port!r}"
+        try:
+            probe = PyroDBAdapter(f"http://{host or 'localhost'}:{port_i}",
+                                  db_name, timeout=5, api_key=api_key or "")
+            probe.connect()
+            probe.disconnect()
+            return f"OK: '{db_name}' connected/created — F10 to save"
+        except Exception as exc:  # noqa: BLE001 - shown in the dialog
+            return f"FAILED: {exc}"[:140]
+
+    @staticmethod
+    def _pyrodb_mongo_company_from_fields(company: str, host: str, port: str,
+                                          db_name: str,
+                                          api_key: str = "") -> dict:
+        """Build a PyroDB MongoDB company profile from Add/Edit fields."""
+        host = (host or "localhost").strip()
+        port = str(port or "27017").strip()
+        if not port.isdigit():
+            raise ValueError("port must be a number")
+        db = ScriptRunner._pyrodb_db_name((db_name or company or "app").strip())
+        profile = {"company": company, "adapter": "pyrodb_mongo",
+                   "db_url": f"mongodb://{host}:{port}", "db_name": db}
+        key = (api_key or "").strip()
+        if key:
+            profile["api_key"] = key
+        return profile
+
+    def _test_pyrodb_mongo_connection(self, host: str, port: str,
+                                      db_name: str,
+                                      api_key: str = "") -> str:
+        """Test a PyroDB MongoDB wire protocol connection.
+
+        Returns a one-line status for the Add/Edit Company dialog.
+        """
+        db_name = self._pyrodb_db_name(db_name or "app")
+        try:
+            port_i = int(port or "27017")
+        except (TypeError, ValueError):
+            return f"FAILED: invalid port {port!r}"
+        try:
+            probe = PyroDBMongoAdapter(
+                f"mongodb://{host or 'localhost'}:{port_i}",
+                db_name, timeout=5, api_key=api_key or "")
+            probe.connect()
+            probe.disconnect()
+            return f"OK: '{db_name}' connected via MongoDB — F10 to save"
+        except Exception as exc:  # noqa: BLE001 - shown in the dialog
+            return f"FAILED: {exc}"[:140]
 
     @staticmethod
     def _start_sqld_server(db_url: str, company_name: str) -> str:
@@ -872,7 +1612,15 @@ class ScriptRunner:
         if not companies:
             seed = {"company": self.company_name or "Default Company",
                     "active": True}
-            if isinstance(self.db, RemoteSQLAdapter):
+            if isinstance(self.db, PyroDBMongoAdapter):
+                seed["adapter"] = "pyrodb_mongo"
+                seed["db_url"] = self.db.base_url
+                seed["db_name"] = self.db.db_name
+            elif isinstance(self.db, PyroDBAdapter):
+                seed["adapter"] = "pyrodb"
+                seed["db_url"] = self.db.base_url
+                seed["db_name"] = self.db.db_name
+            elif isinstance(self.db, RemoteSQLAdapter):
                 seed["db_url"] = self.db.db_url
             else:
                 seed["db_file"] = getattr(self.db, "db_path", "app.db")
@@ -1016,6 +1764,11 @@ class ScriptRunner:
             is_ws = bool(companies[sel].get("db_url", "").startswith("ws")
                          ) if companies else False
             bar_parts = ["Enter=Switch", "A=Add", "E=Edit", "D=Delete"]
+            sel_comp = companies[sel] if companies else {}
+            if sel_comp.get("adapter") == "pyrodb":
+                bar_parts.append("T=Test")
+                bar_parts.append("R=Refresh")
+            bar_parts.append("P=New PyroDB")
             if is_ws:
                 srv_up = server_status.get(sel)
                 if srv_up:
@@ -1086,6 +1839,39 @@ class ScriptRunner:
                     companies.append(result)
                     self._save_companies(companies)
                     refresh_status(len(companies) - 1)
+            elif key in (ord('p'), ord('P')):
+                # New PyroDB connection, pre-set to the PyroDB type.
+                result = self._edit_company_dialog(stdscr, {
+                    "company": "PyroDB",
+                    "adapter": "pyrodb",
+                    "db_url": os.environ.get(
+                        "PYRODB_URL", "http://127.0.0.1:8080"),
+                })
+                if result:
+                    companies.append(result)
+                    self._save_companies(companies)
+                    refresh_status(len(companies) - 1)
+            elif key in (ord('t'), ord('T')):
+                # Test the selected PyroDB connection (creates the database
+                # when it does not exist yet).
+                if companies and companies[sel].get("adapter") == "pyrodb":
+                    from urllib.parse import urlparse
+                    comp = companies[sel]
+                    parsed = urlparse(comp.get("db_url") or "")
+                    status_msg = self._test_pyrodb_connection(
+                        parsed.hostname or "localhost",
+                        str(parsed.port or 8080),
+                        comp.get("db_name") or comp.get("company") or "")
+                    refresh_status(sel)
+                elif companies and companies[sel].get("adapter") == "pyrodb_mongo":
+                    from urllib.parse import urlparse
+                    comp = companies[sel]
+                    parsed = urlparse(comp.get("db_url") or "")
+                    status_msg = self._test_pyrodb_mongo_connection(
+                        parsed.hostname or "localhost",
+                        str(parsed.port or 27017),
+                        comp.get("db_name") or comp.get("company") or "")
+                    refresh_status(sel)
             elif key in (curses.KEY_F4, ord('e'), ord('E')):
                 if companies:
                     result = self._edit_company_dialog(
@@ -1172,7 +1958,7 @@ class ScriptRunner:
         """
         from urllib.parse import urlparse
         max_y, max_x = stdscr.getmaxyx()
-        adapter_types = ["sqlite", "remote", "firebird", "remote-fb"]
+        adapter_types = ["sqlite", "remote", "firebird", "remote-fb", "pyrodb", "pyrodb_mongo"]
         box_h = 20
         box_w = min(60, max_x - 4)
         y = max(0, (max_y - box_h) // 2)
@@ -1185,6 +1971,7 @@ class ScriptRunner:
         db_name = ""
         user = ""
         password = ""
+        api_key = ""
         adapter_idx = 0  # sqlite
         if existing:
             company = existing.get("company", "")
@@ -1204,6 +1991,20 @@ class ScriptRunner:
                 db_name = existing.get("database", "")
                 user = existing.get("user", "sysdba")
                 password = existing.get("password", "")
+            elif existing.get("adapter") == "pyrodb":
+                adapter_idx = adapter_types.index("pyrodb")
+                parsed = urlparse(existing.get("db_url") or "")
+                host = parsed.hostname or "localhost"
+                port = str(parsed.port or 8087)
+                db_name = existing.get("db_name", "")
+                api_key = existing.get("api_key", "")
+            elif existing.get("adapter") == "pyrodb_mongo":
+                adapter_idx = adapter_types.index("pyrodb_mongo")
+                parsed = urlparse(existing.get("db_url") or "")
+                host = parsed.hostname or "localhost"
+                port = str(parsed.port or 27017)
+                db_name = existing.get("db_name", "")
+                api_key = existing.get("api_key", "")
             elif existing.get("db_url", ""):
                 adapter_idx = 1  # remote SQLite
                 parsed = urlparse(existing["db_url"])
@@ -1221,8 +2022,11 @@ class ScriptRunner:
         base_labels = ["Type:        ", "Company Name:", "Host / IP:   ",
                        "Port:        ", "Database:    ", "User:        ",
                        "Password:    "]
+        _initial_pyro = adapter_types[adapter_idx] in ("pyrodb",
+                                                       "pyrodb_mongo")
+        # Field 6 is shared: Password for firebird/remote, API Key for PyroDB.
         fields = [adapter_types[adapter_idx], company, host, port,
-                  db_name, user, password]
+                  db_name, user, api_key if _initial_pyro else password]
         field_count = 7
         field_idx = 0
 
@@ -1231,9 +2035,12 @@ class ScriptRunner:
             "remote":    "Unified Server.exe. Host + Port connect. Access Pwd = the server company's access_password (blank = none).",
             "firebird":  "Direct Firebird. Database = path to .fdb",
             "remote-fb": "Legacy Firebird WebSocket profile. Prefer remote on unified Server.exe.",
+            "pyrodb":    "PyroDB HTTP port 8087. API Key = PYRODB_API_KEY (blank = none).",
+            "pyrodb_mongo": "PyroDB Mongo port 27017 (SASL PLAIN). API Key = PYRODB_API_KEY.",
         }
 
         curses.curs_set(1)
+        test_msg = ""
         while True:
             cur_type = fields[0]
             try:
@@ -1250,10 +2057,20 @@ class ScriptRunner:
                     labels[4] = "Database File:"
                 elif cur_type in ("firebird", "remote-fb"):
                     labels[4] = "Database Path:"
+                elif cur_type == "pyrodb":
+                    labels[4] = "PyroDB DB:   "
+                    labels[6] = "API Key:     "
+                elif cur_type == "pyrodb_mongo":
+                    labels[4] = "PyroDB DB:   "
+                    labels[6] = "API Key:     "
                 for fi in range(field_count):
-                    # Hide the User field for non-firebird types; hide the
-                    # Password/Access-Pwd field for sqlite only.
-                    if fi >= 5 and cur_type not in ("firebird", "remote-fb", "remote"):
+                    # User is firebird/remote-fb only; field 6 is the password
+                    # for firebird/remote/remote-fb and the API Key for PyroDB.
+                    if fi == 5 and cur_type not in ("firebird", "remote-fb"):
+                        continue
+                    if fi == 6 and cur_type not in ("firebird", "remote-fb",
+                                                    "remote", "pyrodb",
+                                                    "pyrodb_mongo"):
                         continue
                     row_y = 2 + fi * 2
                     if row_y >= box_h - 3:
@@ -1266,13 +2083,17 @@ class ScriptRunner:
                     if fi == 0:  # type — highlight
                         attr |= curses.A_BOLD
                     win.addstr(row_y, 17, val.ljust(fw)[:fw], attr)
-                hint = hints.get(cur_type, "")
-                if field_idx == 0:
+                hint = test_msg or hints.get(cur_type, "")
+                if field_idx == 0 and not test_msg:
                     hint = "Space = cycle type. " + hint
                 win.addstr(box_h - 3, 2, hint[:box_w - 4], curses.A_DIM)
-                win.addstr(box_h - 2, 2,
-                           "Tab/Enter=Next  Shift+Tab=Prev  F10=Save  ESC=Cancel",
-                           curses.A_DIM)
+                if cur_type in ("pyrodb", "pyrodb_mongo"):
+                    keys_line = ("Tab/Enter=Next  Shift+Tab=Prev  "
+                                 "F9=Test/Create DB  F10=Save  ESC=Cancel")
+                else:
+                    keys_line = ("Tab/Enter=Next  Shift+Tab=Prev  "
+                                 "F10=Save  ESC=Cancel")
+                win.addstr(box_h - 2, 2, keys_line[:box_w - 4], curses.A_DIM)
                 # Position cursor at end of active field text
                 cur_row = 2 + field_idx * 2
                 cur_col = 17 + len(fields[field_idx])
@@ -1293,37 +2114,84 @@ class ScriptRunner:
 
             if key in (9, curses.KEY_ENTER, 10, 13, curses.PADENTER):  # Tab or Enter = next field
                 field_idx = (field_idx + 1) % field_count
-                # Skip hidden fields: User always, Access-Pwd for sqlite only
+                # Skip hidden fields (User, and Password/API Key per type)
                 while ((field_idx == 5
                         and fields[0] not in ("firebird", "remote-fb"))
                        or (field_idx == 6
-                           and fields[0] not in ("firebird", "remote-fb", "remote"))):
+                           and fields[0] not in ("firebird", "remote-fb",
+                                                 "remote", "pyrodb",
+                                                 "pyrodb_mongo"))):
                     field_idx = (field_idx + 1) % field_count
             elif key == 353:  # Shift+Tab = previous field
                 field_idx = (field_idx - 1) % field_count
                 while ((field_idx == 5
                         and fields[0] not in ("firebird", "remote-fb"))
                        or (field_idx == 6
-                           and fields[0] not in ("firebird", "remote-fb", "remote"))):
+                           and fields[0] not in ("firebird", "remote-fb",
+                                                 "remote", "pyrodb",
+                                                 "pyrodb_mongo"))):
                     field_idx = (field_idx - 1) % field_count
             elif key == 32 and field_idx == 0:  # Space on type field
+                old_type = fields[0]
                 adapter_idx = (adapter_idx + 1) % len(adapter_types)
-                fields[0] = adapter_types[adapter_idx]
-                # Set default port for type
                 cur = adapter_types[adapter_idx]
+                # Field 6 holds Password for firebird/remote, API Key for
+                # PyroDB — keep the two values apart while cycling.
+                old_pyro = old_type in ("pyrodb", "pyrodb_mongo")
+                new_pyro = cur in ("pyrodb", "pyrodb_mongo")
+                if old_pyro and not new_pyro:
+                    api_key = fields[6]
+                    fields[6] = password
+                elif not old_pyro and new_pyro:
+                    password = fields[6]
+                    fields[6] = api_key
+                fields[0] = cur
+                # Set default port for type
                 if cur == "firebird":
-                    if not fields[3] or fields[3] in ("8081", "8082"):
+                    if not fields[3] or fields[3] in ("8081", "8082", "8087",
+                                                      "27017"):
                         fields[3] = "3050"
                     if not fields[5]:
                         fields[5] = "sysdba"
                 elif cur == "remote-fb":
-                    if not fields[3] or fields[3] in ("3050", "8081"):
+                    if not fields[3] or fields[3] in ("3050", "8081", "8087",
+                                                      "27017"):
                         fields[3] = "8082"
                     if not fields[5]:
                         fields[5] = "sysdba"
                 elif cur == "remote":
-                    if not fields[3] or fields[3] in ("3050", "8082"):
+                    if not fields[3] or fields[3] in ("3050", "8082", "8087",
+                                                      "27017"):
                         fields[3] = "8081"
+                elif cur == "pyrodb":
+                    if not fields[3] or fields[3] in ("3050", "8081", "8082",
+                                                      "27017"):
+                        fields[3] = "8087"
+                    if not fields[2]:
+                        fields[2] = "localhost"
+                elif cur == "pyrodb_mongo":
+                    if not fields[3] or fields[3] in ("3050", "8081", "8082",
+                                                      "8087"):
+                        fields[3] = "27017"
+                    if not fields[2]:
+                        fields[2] = "localhost"
+            elif key == curses.KEY_F9 and fields[0] in ("pyrodb", "pyrodb_mongo"):
+                # Create (if needed) and connect the database before saving,
+                # so Switch Company can verify a brand-new PyroDB connection.
+                fields[4] = self._pyrodb_db_name(
+                    fields[4].strip() or fields[1].strip())
+                if fields[0] == "pyrodb_mongo":
+                    test_msg = self._test_pyrodb_mongo_connection(
+                        fields[2].strip() or "localhost",
+                        fields[3].strip() or "27017",
+                        fields[4],
+                        fields[6].strip())
+                else:
+                    test_msg = self._test_pyrodb_connection(
+                        fields[2].strip() or "localhost",
+                        fields[3].strip() or "8087",
+                        fields[4],
+                        fields[6].strip())
             elif key == curses.KEY_F10:  # F10 = Save
                 curses.curs_set(0)
                 cur_type = fields[0]
@@ -1368,6 +2236,22 @@ class ScriptRunner:
                     result["db_url"] = f"ws://{host}:{port}"
                     if password:
                         result["access_password"] = password
+                elif cur_type == "pyrodb":
+                    try:
+                        result.update(self._pyrodb_company_from_fields(
+                            company, host, port, db_name, fields[6].strip()))
+                    except ValueError as exc:
+                        test_msg = f"FAILED: {exc}"
+                        curses.curs_set(1)
+                        continue
+                elif cur_type == "pyrodb_mongo":
+                    try:
+                        result.update(self._pyrodb_mongo_company_from_fields(
+                            company, host, port, db_name, fields[6].strip()))
+                    except ValueError as exc:
+                        test_msg = f"FAILED: {exc}"
+                        curses.curs_set(1)
+                        continue
                 else:
                     if not db_name:
                         db_name = company.replace(" ", "_").lower()
@@ -1700,7 +2584,25 @@ class ScriptRunner:
                 pass
 
             stdscr.refresh()
-            key = stdscr.getch()
+            key = normalize_wch(stdscr.get_wch())
+
+            if is_unicode_char(key):
+                # Thai keypress — native Tk Thai editor for the focused
+                # text field (business name/address etc. — printed on PDFs)
+                if 0 <= focus_idx < len(widgets):
+                    w = widgets[focus_idx]
+                    if isinstance(w, TextInput):
+                        lbl = (schema[focus_idx]["label"]
+                               if focus_idx < len(schema) else "Thai text")
+                        val = _thai_tk.edit_via_key(stdscr, label=lbl,
+                                                    current=w.buffer,
+                                                    typed=key,
+                                                    pairs=self._thai_pairs())
+                        if val is not None:
+                            w.load(val)
+                continue
+            if isinstance(key, str):
+                key = ord(key)  # ASCII printable — same codes getch() gave
 
             if key == 27:
                 break
@@ -2810,66 +3712,127 @@ class ScriptRunner:
                     zones[c] = "C"
         return lambda c: zones.get(c, "C")
 
-    def _load_lookups(self) -> Dict[str, list]:
-        """Load lookup data from DB tables (JSON storage), with fallback samples."""
-        lookups = {}
-        lookup_tables = set()
+    LOOKUP_EAGER_MAX_ROWS = 400
+
+    def _parse_lookup_rows(self, rows) -> list:
+        """Parse JSON rows, skipping detail and empty records."""
+        parsed = []
+        for row in rows:
+            try:
+                doc = json.loads(row.get("data", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            doc["rowid"] = row.get("rowid")
+            if doc.get("_parent_rowid") is not None:
+                continue
+            real_keys = [k for k in doc
+                         if k != "rowid" and not k.startswith("_")]
+            if not real_keys:
+                continue
+            parsed.append(doc)
+        return parsed
+
+    def _lookup_stats(self, table: str):
+        """(row_count, max_rowid) for a lookup table, or (None, None)."""
+        try:
+            rows = self.db.query(
+                f'SELECT COUNT(*) AS n, MAX(rowid) AS mx FROM "{table}"')
+        except Exception as e:
+            self._log(e, context=f"lookup stats {table}")
+            return None, None
+        if not rows:
+            return None, None
+        try:
+            return (int(rows[0].get("n") or 0),
+                    int(rows[0].get("mx") or 0))
+        except (TypeError, ValueError):
+            return None, None
+
+    def _read_lookup_table(self, table: str) -> list:
+        return self._parse_lookup_rows(
+            self.db.query(f'SELECT rowid, data FROM "{table}"'))
+
+    def _lookup_tables(self) -> list:
+        tables = set()
         for form in self.app.get("forms", {}).values():
             if isinstance(form, list):
                 for field in form:
                     if "lookup" in field:
-                        lookup_tables.add(field["lookup"])
-        # Also scan grid column lookups
+                        tables.add(field["lookup"])
         for grid in self.app.get("grids", {}).values():
             for col in grid.get("columns", []):
                 if "lookup" in col:
-                    lookup_tables.add(col["lookup"])
-        if self.db:
-            tables = sorted(lookup_tables)
-            # Batch all lookup queries in single round-trip if adapter supports it
-            def _parse_lookup_rows(rows):
-                """Parse JSON rows, skip empty/detail records."""
-                parsed = []
-                for row in rows:
-                    try:
-                        doc = json.loads(row.get("data", "{}"))
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                    doc["rowid"] = row.get("rowid")
-                    # Skip detail rows and empty records
-                    if doc.get("_parent_rowid") is not None:
-                        continue
-                    real_keys = [k for k in doc if k != "rowid" and not k.startswith("_")]
-                    if not real_keys:
-                        continue
-                    parsed.append(doc)
-                return parsed
+                    tables.add(col["lookup"])
+        return sorted(tables)
 
-            if hasattr(self.db, 'query_many') and tables:
-                queries = [(f'SELECT rowid, data FROM "{t}"', ()) for t in tables]
-                try:
-                    results = self.db.query_many(queries)
-                    for table, rows in zip(tables, results):
-                        lookups[table] = _parse_lookup_rows(rows)
-                except Exception as e:
-                    self._log(e, context="batch lookup SELECT")
-                    # Fall back to one-by-one
-                    for table in tables:
-                        try:
-                            rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
-                            lookups[table] = _parse_lookup_rows(rows)
-                        except Exception as e2:
-                            self._log(e2, context=f"lookup SELECT {table}")
-                            lookups[table] = []
+    def _load_lookups(self, eager: bool = False) -> Dict[str, list]:
+        """Load lookup data from DB tables (JSON storage).
+
+        Tables whose read FAILED are recorded in ``self._lookup_failed`` so
+        ``_reload_lookups`` can keep the previous rows instead of blanking a
+        perfectly good picker because of one transient DB hiccup.
+
+        Big tables are NOT read on connect: fdb fetches one row per round
+        trip, so a 3,000-row ``item`` over a WAN link costs about a minute and
+        made a company switch look frozen. Those tables are served from the
+        per-company disk cache (``lookup_cache``) or left lazy and loaded the
+        first time a picker needs them.
+        """
+        lookups = {}
+        self._lookup_failed = set()
+        self._lookup_lazy = set()
+        if not self.db:
+            return lookups
+        tables = self._lookup_tables()
+        if not tables:
+            return lookups
+        cache_key = self._effective_cache_key()
+        pending = []
+        for table in tables:
+            count, mx = self._lookup_stats(table)
+            if count is None:
+                self._lookup_failed.add(table)
+                lookups[table] = []
+                continue
+            if count == 0:
+                lookups[table] = []
+                continue
+            if count > self.LOOKUP_EAGER_MAX_ROWS and not eager:
+                cached = (lookup_cache.load(cache_key, table, count, mx)
+                          if cache_key else None)
+                if cached is not None:
+                    lookups[table] = cached
+                else:
+                    lookups[table] = []
+                    self._lookup_lazy.add(table)
+                continue
+            pending.append((table, count, mx))
+
+        results = None
+        names = [t for t, _c, _m in pending]
+        if names and hasattr(self.db, "query_many"):
+            try:
+                results = self.db.query_many(
+                    [(f'SELECT rowid, data FROM "{t}"', ()) for t in names])
+                if len(results) < len(names):
+                    self._lookup_failed.update(names[len(results):])
+            except Exception as e:
+                self._log(e, context="batch lookup SELECT")
+                results = None
+        for idx, (table, count, mx) in enumerate(pending):
+            if results is not None and idx < len(results):
+                rows = self._parse_lookup_rows(results[idx])
             else:
-                for table in tables:
-                    try:
-                        rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
-                        lookups[table] = _parse_lookup_rows(rows)
-                    except Exception as e:
-                        self._log(e, context=f"lookup SELECT {table}")
-                        lookups[table] = []
-        # Provide fallback sample data for common tables if empty
+                try:
+                    rows = self._read_lookup_table(table)
+                except Exception as e:
+                    self._log(e, context=f"lookup SELECT {table}")
+                    self._lookup_failed.add(table)
+                    rows = []
+            lookups[table] = rows
+            if rows and cache_key:
+                lookup_cache.save(cache_key, table, count, mx, rows)
+        # Fallback sample data for common tables if empty
         if not lookups.get("customers"):
             lookups["customers"] = [
                 {"code": "C001", "name": "Acme Supplies"},
@@ -2882,14 +3845,70 @@ class ScriptRunner:
             ]
         return lookups
 
-    def _reload_lookups(self) -> Dict[str, list]:
+    def _effective_cache_key(self) -> str:
+        """Cache identity: the company profile, or the adapter's own db."""
+        key = getattr(self, "_lookup_cache_key", "") or ""
+        if key or not self.db:
+            return key
+        db = self.db
+        parts = [type(db).__name__]
+        for attr in ("db_path", "name", "host", "port", "db", "url"):
+            try:
+                value = getattr(db, attr, "")
+            except Exception:
+                value = ""
+            if isinstance(value, (str, int)) and value != "":
+                parts.append(str(value))
+        return "|".join(parts)
+
+    def _reload_one_lookup(self, table: str, force: bool = False) -> list:
+        """Load one lookup table, using/refreshing the disk cache."""
+        cache_key = self._effective_cache_key()
+        count, mx = self._lookup_stats(table)
+        if count is not None and cache_key and not force:
+            cached = lookup_cache.load(cache_key, table, count, mx)
+            if cached is not None:
+                return cached
+        try:
+            rows = self._read_lookup_table(table)
+        except Exception as e:
+            self._log(e, context=f"lookup SELECT {table}")
+            self._lookup_failed = getattr(self, "_lookup_failed", set())
+            self._lookup_failed.add(table)
+            return []
+        if count is not None and cache_key:
+            lookup_cache.save(cache_key, table, count, mx, rows)
+        return rows
+
+    def _reload_lookups(self, table: str = None,
+                        force: bool = False) -> Dict[str, list]:
         """Re-read lookup tables and refresh the shared cache in place.
 
-        The cache is built once at startup; if that read failed (remote server
-        not ready yet, table created later) F4 lookups stayed empty for the
-        whole session. Screens call this on demand so the cache can heal.
+        With ``table`` only that lookup is (re)loaded — the F4 path passes the
+        name it needs, so a huge table is read on demand rather than at every
+        connect. ``force`` skips the disk cache and refreshes it.
         """
+        if table:
+            rows = self._reload_one_lookup(table, force=force)
+            previous = (self.lookup_data.get(table)
+                        if isinstance(self.lookup_data, dict) else None)
+            if not rows and previous and table in getattr(self, "_lookup_failed", set()):
+                rows = list(previous)
+            if isinstance(self.lookup_data, dict):
+                self.lookup_data[table] = rows
+                return self.lookup_data
+            return {table: rows}
         fresh = self._load_lookups()
+        failed = getattr(self, "_lookup_failed", set())
+        previous = self.lookup_data if isinstance(self.lookup_data, dict) else {}
+        kept = [t for t in failed
+                if not fresh.get(t) and previous.get(t)]
+        for table in kept:
+            fresh[table] = list(previous[table])
+        if kept:
+            self._log(
+                RuntimeError(f"lookup load failed, kept cached rows for {sorted(kept)}"),
+                context="lookup reload")
         if isinstance(self.lookup_data, dict):
             self.lookup_data.clear()
             self.lookup_data.update(fresh)
@@ -2916,7 +3935,7 @@ class ScriptRunner:
         table_name = form_id.replace("_form", "")
         max_seq = 0
         try:
-            rows = self.db.query(f'SELECT data FROM "{table_name}"')
+            rows = self._query_docs_prefix(table_name, field_id, doc_prefix)
             for row in rows:
                 try:
                     doc = json.loads(row.get("data", "{}"))
@@ -2977,7 +3996,7 @@ class ScriptRunner:
             seed = name if suffix == 0 else f"{name}#{suffix}"
             candidate = self._gen_online_id(seed)
             try:
-                rows = self.db.query(f'SELECT rowid, data FROM "{table_name}"')
+                rows = self._query_docs_eq(table_name, "online_id", candidate)
                 collision = False
                 for row in rows:
                     doc = json.loads(row.get("data", "{}"))
@@ -3038,6 +4057,25 @@ class ScriptRunner:
             name, table_name, own_rowid=own_rowid)
         return doc
 
+    def _cache_lookup_row(self, table: str, rowid, doc, deleted: bool = False):
+        """Keep the lookup disk cache in sync after an app-side write."""
+        key = getattr(self, "_lookup_cache_key", "") or ""
+        if not key or rowid is None:
+            return
+        entry = None
+        if not deleted and isinstance(doc, dict):
+            entry = dict(doc)
+            entry["rowid"] = rowid
+        if not lookup_cache.patch(key, table, rowid, entry, deleted=deleted):
+            lookup_cache.invalidate(key, table)
+        data = self.lookup_data if isinstance(self.lookup_data, dict) else None
+        if data is not None and table in data:
+            rows = [r for r in data[table]
+                    if str(r.get("rowid")) != str(rowid)]
+            if entry is not None:
+                rows.append(entry)
+            data[table] = rows
+
     def _save_form_data(self, form_id: str, values: Dict[str, Any]):
         """Insert a row as JSON blob. Returns new rowid or None."""
         if not self.db:
@@ -3050,8 +4088,10 @@ class ScriptRunner:
         sql = f'INSERT INTO "{table_name}" (data) VALUES (?)'
         try:
             _, lastrowid = self.db.execute(sql, (json.dumps(doc),))
+            self._cache_lookup_row(table_name, lastrowid, doc)
             return lastrowid
         except Exception as e:
+            self._last_save_error = str(e)
             self._log(e, context=f"INSERT {table_name}")
             return None
 
@@ -3067,8 +4107,10 @@ class ScriptRunner:
         sql = f'UPDATE "{table_name}" SET data = ? WHERE rowid = ?'
         try:
             self.db.execute(sql, (json.dumps(doc), rowid))
+            self._cache_lookup_row(table_name, rowid, doc)
             return True
         except Exception as e:
+            self._last_save_error = str(e)
             self._log(e, context=f"UPDATE {table_name} rowid={rowid}")
             return False
 
@@ -3089,7 +4131,8 @@ class ScriptRunner:
         # Delete only this parent's detail rows — collect rowids first,
         # then batch delete in a single statement to reduce round-trips
         try:
-            existing = self.db.query(f'SELECT rowid, data FROM "{table_name}"')
+            existing = self._query_docs_eq(table_name, "_parent_rowid",
+                                           parent_rowid)
             del_ids = []
             for ex_row in existing:
                 try:
@@ -3228,8 +4271,21 @@ class ScriptRunner:
             return []
         parent_form = grid_def.get("parent", "")
         table_name = parent_form.replace("_form", "")
+
+        if parent_rowid is None:
+            # Master listing: served from the shared row cache. Reading a
+            # 3,000-row table from a WAN Firebird costs one round trip per row
+            # (~1 min), which made "open Item Master" look frozen.
+            try:
+                docs = self._cached_master_docs(table_name)
+            except Exception as e:
+                self._log(e, context=f"grid data SELECT {table_name}")
+                return []
+            return [doc for doc in docs if self._view_filter_ok(doc, view_filter)]
+
         try:
-            rows = self.db.query(f'SELECT rowid, data FROM "{table_name}"')
+            rows = self._query_docs_eq(table_name, "_parent_rowid",
+                                       parent_rowid)
         except Exception as e:
             self._log(e, context=f"grid data SELECT {table_name}")
             return []
@@ -3240,38 +4296,72 @@ class ScriptRunner:
             except (json.JSONDecodeError, TypeError):
                 doc = {}
             doc["rowid"] = row.get("rowid")
-            # Filter by parent if requested
-            if parent_rowid is not None:
-                if doc.get("_parent_rowid") != parent_rowid:
-                    continue
-            else:
-                # Listing grid: skip detail rows and empty records
-                if doc.get("_parent_rowid") is not None:
-                    continue
-                # Skip empty records (only rowid, no real data)
-                real_keys = [k for k in doc if k != "rowid" and not k.startswith("_")]
-                if not real_keys:
-                    continue
-            # Apply LISTVIEW filter
-            if view_filter and view_filter != "*":
-                try:
-                    ctx = {"__builtins__": {}, "abs": abs, "min": min, "max": max}
-                    for k, v in doc.items():
-                        if k.startswith("_"):
-                            continue
-                        if v is None or v == '':
-                            ctx[k] = 0
-                        else:
-                            try:
-                                ctx[k] = float(str(v).replace(",", ""))
-                            except (ValueError, TypeError):
-                                ctx[k] = str(v)
-                    if not eval(view_filter, ctx):  # noqa: S307
-                        continue
-                except Exception:
-                    pass
-            result.append(doc)
+            if doc.get("_parent_rowid") != parent_rowid:
+                continue
+            if self._view_filter_ok(doc, view_filter):
+                result.append(doc)
         return result
+
+    def _cached_master_docs(self, table: str) -> list:
+        """Master rows of a table for listing grids (cache-aware)."""
+        return self._reload_one_lookup(table)
+
+    @staticmethod
+    def _doc_token(field: str, value) -> str:
+        """JSON text fragment for ``"field": value`` (json.dumps spacing)."""
+        return json.dumps(field) + ": " + json.dumps(value)
+
+    def _query_docs_eq(self, table: str, field: str, value):
+        """Docs whose field equals a scalar, filtered by the database.
+
+        Doc tables keep JSON in one column; the equality value is a literal
+        substring of that text, so the scan moves to the server instead of
+        reading every row over the wire (one round trip, few rows back).
+        """
+        full = f'SELECT rowid, data FROM "{table}"'
+        if isinstance(value, str) and ("%" in value or "_" in value):
+            return self.db.query(full)
+        try:
+            token = self._doc_token(field, value)
+        except (TypeError, ValueError):
+            return self.db.query(full)
+        try:
+            return self.db.query(f'{full} WHERE "data" LIKE ?', (f"%{token}%",))
+        except Exception:
+            return self.db.query(full)
+
+    def _query_docs_prefix(self, table: str, field: str, prefix: str):
+        """Docs whose string field starts with ``prefix`` (server-side)."""
+        full = f'SELECT rowid, data FROM "{table}"'
+        if not prefix or "%" in prefix or "_" in prefix:
+            return self.db.query(full)
+        token = json.dumps(field) + ': "' + prefix
+        try:
+            return self.db.query(f'{full} WHERE "data" LIKE ?', (f"%{token}%",))
+        except Exception:
+            return self.db.query(full)
+
+
+    @staticmethod
+    def _view_filter_ok(doc: dict, view_filter: str) -> bool:
+        """Apply a LISTVIEW filter expression to one document."""
+        if not view_filter or view_filter == "*":
+            return True
+        try:
+            ctx = {"__builtins__": {}, "abs": abs, "min": min, "max": max}
+            for k, v in doc.items():
+                if k.startswith("_"):
+                    continue
+                if v is None or v == '':
+                    ctx[k] = 0
+                else:
+                    try:
+                        ctx[k] = float(str(v).replace(",", ""))
+                    except (ValueError, TypeError):
+                        ctx[k] = str(v)
+            return bool(eval(view_filter, ctx))  # noqa: S307
+        except Exception:
+            return True
 
     def _prefill_detail(self, grid_id: str, prefill: Dict) -> List[Dict]:
         """Load rows from a source table to pre-populate a detail grid.
@@ -3364,6 +4454,110 @@ class ScriptRunner:
             pass
         return totals
 
+    def _customer_storage(self, customer: str,
+                          warehouse_id: str = "") -> Dict[str, dict]:
+        """Sum warehouse_storage balance per part for ONE customer.
+
+        Stock in dbnocode is owned per customer (Put-Away stores
+        ``customer = for_customer``), so a Web Order for a customer must only
+        see that customer's rows — never the whole warehouse.
+        """
+        totals: Dict[str, dict] = {}
+        customer = str(customer or "").strip()
+        if not self.db or not customer:
+            return totals
+        try:
+            rows = self.db.query('SELECT data FROM "warehouse_storage"')
+        except Exception as e:
+            self._log(e, context="customer storage SELECT warehouse_storage")
+            return totals
+        for row in rows:
+            try:
+                doc = json.loads(row.get("data", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if str(doc.get("customer", "")).strip() != customer:
+                continue
+            if warehouse_id and str(doc.get("warehouse", "")).strip() != warehouse_id:
+                continue
+            pn = str(doc.get("part_no", "")).strip()
+            if not pn:
+                continue
+            try:
+                bal = float(doc.get("balance", 0) or 0)
+            except (ValueError, TypeError):
+                bal = 0.0
+            if bal <= 0:
+                continue
+            info = totals.setdefault(pn, {"balance": 0.0})
+            info["balance"] += bal
+            for key in ("uom", "pack_uom", "issue_uom"):
+                if not info.get(key) and doc.get(key):
+                    info[key] = str(doc.get(key)).strip()
+            if not info.get("pack_qty") and doc.get("pack_qty"):
+                info["pack_qty"] = doc.get("pack_qty")
+            if not info.get("lot_no") and doc.get("lot_no"):
+                info["lot_no"] = str(doc.get("lot_no"))
+            if not info.get("location") and doc.get("location"):
+                info["location"] = str(doc.get("location"))
+        return totals
+
+    @staticmethod
+    def _num_or_zero(value) -> float:
+        try:
+            return float(str(value).replace(",", "")) if value not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _scope_entry_rows_to_customer(self, rows: List[dict],
+                                      customer: str,
+                                      warehouse_id: str = "") -> List[dict]:
+        """Restrict entry-grid rows to a customer's stock, in ISSUE UOM.
+
+        Order/pick quantities are expressed in the item's issue UOM (e.g. BOX)
+        while pack UOM, pack qty and the availability converted to packs stay
+        visible, matching the pystock Web Order Entry screen.
+        """
+        storage = self._customer_storage(customer, warehouse_id)
+        if not storage:
+            return []
+        scoped = []
+        for row in rows:
+            pn = str(row.get("part_no", "")).strip()
+            info = storage.get(pn)
+            if not info:
+                continue
+            balance = float(info.get("balance", 0) or 0)
+            part = dict(row)
+            base_uom = str(part.get("uom") or "").strip()
+            pack_uom = str(part.get("pack_uom")
+                           or info.get("pack_uom") or "").strip()
+            pack_qty = self._num_or_zero(part.get("pack_qty")
+                                         or info.get("pack_qty"))
+            issue_uom = str(part.get("issue_uom")
+                            or info.get("issue_uom") or "").strip()
+            if not issue_uom:
+                issue_uom = base_uom
+            use_pack = bool(pack_qty > 1 and issue_uom and pack_uom
+                            and issue_uom.upper() == pack_uom.upper())
+            qty_issue = balance / pack_qty if use_pack else balance
+            unit_price = self._num_or_zero(part.get("unit_price"))
+            pack_price = self._num_or_zero(part.get("pack_price"))
+            if use_pack and pack_price > 0:
+                part["unit_price"] = pack_price
+            part["base_unit_price"] = unit_price
+            part["pack_price"] = pack_price
+            part["uom"] = issue_uom
+            part["wh_balance"] = round(qty_issue, 4)
+            part["avail_pack"] = (round(qty_issue, 4) if use_pack else
+                                  round(balance / pack_qty, 4)
+                                  if pack_qty > 1 else round(balance, 4))
+            part["pack_uom"] = pack_uom
+            part["pack_qty"] = pack_qty
+            scoped.append(part)
+        scoped.sort(key=lambda r: str(r.get("part_no", "")))
+        return scoped
+
     def _run_entry_mode(self, stdscr, layout_def):
         """Full-screen grid entry mode (ENTRY forms like Web Order).
 
@@ -3432,14 +4626,27 @@ class ScriptRunner:
                 # Enrich with warehouse_storage balance if grid has wh_balance col
                 wh_bal_cols = [c for c in grid_def.get("columns", [])
                               if c["id"] == "wh_balance"]
-                if wh_bal_cols and data and header_values.get("warehouse"):
-                    wh_id = str(header_values["warehouse"]).strip()
-                    wh_bal = self._aggregate_wh_balance(wh_id)
-                    for row in data:
-                        pn = str(row.get("part_no", "")).strip()
-                        row["wh_balance"] = wh_bal.get(pn, 0)
-                    # Filter out items with zero warehouse balance
-                    data = [r for r in data if r.get("wh_balance", 0) > 0]
+                if wh_bal_cols and data:
+                    wh_id = str(header_values.get("warehouse") or "").strip()
+                    cust = str(header_values.get("cust_code")
+                               or header_values.get("customer_id")
+                               or "").strip()
+                    if cust:
+                        # Web Order: only this customer's stock, in ISSUE UOM
+                        data = self._scope_entry_rows_to_customer(
+                            data, cust, wh_id)
+                        if not data:
+                            self._show_message(
+                                stdscr,
+                                f"No inventory found for customer {cust}.")
+                            return "__back__"
+                    elif wh_id:
+                        wh_bal = self._aggregate_wh_balance(wh_id)
+                        for row in data:
+                            pn = str(row.get("part_no", "")).strip()
+                            row["wh_balance"] = wh_bal.get(pn, 0)
+                        # Filter out items with zero warehouse balance
+                        data = [r for r in data if r.get("wh_balance", 0) > 0]
 
             if not data:
                 self._show_message(stdscr, "No items available")
@@ -3687,7 +4894,24 @@ class ScriptRunner:
                 stdscr.refresh()
 
             # ── Input ──
-            key = stdscr.getch()
+            key = normalize_wch(stdscr.get_wch())
+
+            if is_unicode_char(key):
+                # Thai keypress in a cell — native Tk Thai editor replaces
+                # the cell buffer (the only place Thai can be typed/seen)
+                if editing and ce_ci >= 0:
+                    col = grid.columns[ce_ci]
+                    if not col.numeric:
+                        val = _thai_tk.edit_via_key(stdscr, label=col.label,
+                                                    current=edit_buf,
+                                                    typed=key,
+                                                    pairs=self._thai_pairs())
+                        if val is not None:
+                            edit_buf = val
+                            edit_pos = len(edit_buf)
+                continue
+            if isinstance(key, str):
+                key = ord(key)  # ASCII printable — same codes getch() gave
 
             # ESC
             if key == 27:
@@ -4124,7 +5348,26 @@ class ScriptRunner:
                     pass
             stdscr.refresh()
 
-            key = stdscr.getch()
+            key = normalize_wch(stdscr.get_wch())
+
+            if is_unicode_char(key):
+                # Thai keypress — native Tk Thai editor for the focused
+                # text field; the value is stored for the PDF printer
+                if focus < len(widgets):
+                    w = widgets[focus]
+                    if isinstance(w, TextInput):
+                        lbl = (labels[focus][0]
+                               if focus < len(labels) else "Thai text")
+                        val = _thai_tk.edit_via_key(stdscr, label=lbl,
+                                                    current=w.buffer,
+                                                    typed=key,
+                                                    pairs=self._thai_pairs())
+                        if val is not None:
+                            w.load(val)
+                continue
+            if isinstance(key, str):
+                key = ord(key)  # ASCII printable — same codes getch() gave
+
             if key == 27:
                 stdscr.nodelay(True)
                 nk = stdscr.getch()
@@ -4437,11 +5680,18 @@ class ScriptRunner:
 
     @staticmethod
     def _confirm_action(stdscr, message: str, title: str = "Confirm") -> bool:
-        """Show a centered Y/N confirmation dialog."""
+        """Show a centered Y/N confirmation dialog (multi-line messages ok).
+        Returns True only on Y; N or ESC cancels."""
         max_y, max_x = stdscr.getmaxyx()
-        msg = f" {message} "
-        box_w = min(max(len(msg) + 4, len(title) + 6, 20), max_x - 4)
-        box_h = 5
+        lines = [line.rstrip() for line in str(message).splitlines()]
+        if not lines:
+            lines = [""]
+        hint = " Y = Yes    N / ESC = No "
+        content_w = max(
+            (len(line) for line in lines), default=0)
+        box_w = min(max(content_w + 4, len(hint) + 4, len(title) + 6, 28),
+                    max_x - 4)
+        box_h = min(len(lines) + 5, max_y - 2)
         y = max(0, (max_y - box_h) // 2)
         x = max(0, (max_x - box_w) // 2)
         try:
@@ -4449,14 +5699,24 @@ class ScriptRunner:
             win.attron(curses.A_BOLD)
             win.border()
             win.addstr(0, 2, f" {title[:box_w - 6]} ", curses.A_BOLD)
-            display = msg[:box_w - 4]
-            win.addstr(2, 2, display, curses.A_REVERSE)
+            body_rows = box_h - 3
+            for i, line in enumerate(lines[:body_rows]):
+                win.addstr(1 + i, 2, line[:box_w - 4])
+            win.addstr(box_h - 2, 2, hint[:box_w - 4],
+                       curses.A_BOLD | curses.A_REVERSE)
             win.refresh()
-            stdscr.nodelay(False)
-            key = stdscr.getch()
+            while True:
+                stdscr.nodelay(False)
+                key = stdscr.getch()
+                if key in (ord('y'), ord('Y')):
+                    ok = True
+                    break
+                if key in (ord('n'), ord('N'), 27):
+                    ok = False
+                    break
             stdscr.touchwin()
             stdscr.refresh()
-            return key in (ord('y'), ord('Y'))
+            return ok
         except curses.error:
             return False
 
@@ -4771,6 +6031,39 @@ class ScriptRunner:
             elif key == curses.KEY_RESIZE:
                 continue
 
+    def _resolve_report_thai(self, report_def, rows):
+        """Decorate report rows with resolved Thai text for columns marked
+        with a trailing '*' (id or label). Resolution is purely by the
+        cell's ENGLISH TEXT in the print description table (thai_name):
+        the same text resolves the same Thai everywhere — no per-record
+        memos, no rowid-keyed data. Unmatched values print unchanged (no
+        side effects)."""
+        try:
+            from tui import thai_name as _tn
+            if _tn is None:
+                return
+            cols = report_def.get("columns") or []
+            thai_ids = []
+            for c in cols:
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("id") or "")
+                lab = str(c.get("label") or "")
+                if cid.endswith("*") or lab.endswith("*"):
+                    thai_ids.append(cid.rstrip("*"))
+            if not thai_ids or not rows:
+                return
+            name_map = _tn.get_all(self.db)
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                for cid in thai_ids:
+                    text = _tn.match(name_map, row.get(cid))
+                    if text:
+                        row[f"_thai_{cid}"] = text
+        except Exception:
+            pass
+
     def _run_report(self, stdscr, report_name: str):
         """Execute a report: PARAMS → load → filter → view loop."""
         from dsl_lib.report_engine import (
@@ -4820,6 +6113,10 @@ class ScriptRunner:
 
             # 4. Apply formulas
             rows = apply_formulas(rows, report_def["columns"])
+
+            # 4b. Resolve Thai text for '*' columns (record memo, then
+            # master/lookup memo; missing → original value prints as-is)
+            self._resolve_report_thai(report_def, rows)
 
             # 5. Apply ORDER (explicit sort, then ensure group fields are sorted)
             if report_def.get("order"):
@@ -5299,30 +6596,8 @@ class ScriptRunner:
         if not self.db:
             return
 
-        # ── Build wipe items from DSL RESET block or fallback ──
-        reset_def = self.app.get("reset")
-        items = []  # [(label, {"type": "clear"|"update", ...}), ...]
-        if reset_def:
-            for table in reset_def.get("clears", []):
-                label = table.replace("_", " ").title()
-                items.append((label, {"type": "clear", "table": table}))
-            for upd in reset_def.get("updates", []):
-                table = upd["table"]
-                fields = ", ".join(f"{k}={v}" for k, v in upd["sets"].items())
-                label = f"Zero {table.replace('_', ' ').title()} ({fields})"
-                items.append((label, {"type": "update", "table": table,
-                                      "sets": upd["sets"]}))
-        else:
-            # Fallback: discover tables from forms/grids
-            tables = set()
-            for form_id in self.app.get("forms", {}):
-                tables.add(form_id.replace("_form", ""))
-            for grid_id in self.app.get("grids", {}):
-                tables.add(grid_id.replace("_grid", ""))
-            for table in sorted(tables):
-                label = table.replace("_", " ").title()
-                items.append((label, {"type": "clear", "table": table}))
-
+        # ── Build wipe items from DSL RESET block + live tables ──
+        items = build_wipe_items(self.app, self.db)
         if not items:
             self._show_popup(stdscr, "No tables to reset")
             return
@@ -5453,73 +6728,303 @@ class ScriptRunner:
                 self._execute_wipe(stdscr, items, checked)
                 return
 
+    # Rows per commit while zeroing a doc table. A single transaction over
+    # thousands of WAN rows was minutes long and any late error rolled the
+    # whole reset back, leaving the user with "ran forever, changed nothing".
+    WIPE_BATCH = 250
+
+    def _table_exists(self, table: str) -> bool:
+        try:
+            live = set(self.db.get_table_names())
+        except Exception:
+            return True          # cannot check - let the statement decide
+        return table in live
+
+    def _wipe_flush(self, table: str, chunk: list):
+        for rowid, payload in chunk:
+            self.db.execute(
+                f'UPDATE "{table}" SET data=? WHERE rowid=?', (payload, rowid))
+        chunk.clear()
+
+    def _wipe_update_table(self, table: str, sets: dict, progress=None):
+        """Zero the listed fields on every row of a doc table.
+
+        Rows already at the target values are skipped, commits happen every
+        ``WIPE_BATCH`` rows and ``progress(done, total)`` is called so the
+        screen can show movement instead of appearing hung.
+
+        Returns ``(rows, cache_rows)`` where ``cache_rows`` is the full table
+        in the lookup-cache format (doc + rowid), so the listing screens can
+        show the new values without re-reading thousands of rows.
+        """
+        rows = self.db.query(f'SELECT rowid, data FROM "{table}"')
+        total = len(rows)
+        if progress:
+            progress(0, total)
+        done = 0
+        pending = []
+        cache_rows = []
+        for r in rows:
+            doc = json.loads(r.get("data", "{}") or "{}")
+            changed = False
+            for fld, val in sets.items():
+                try:
+                    value = (float(val) if '.' in str(val) else int(val))
+                except (TypeError, ValueError):
+                    value = val
+                if doc.get(fld) != value:
+                    doc[fld] = value
+                    changed = True
+            cache_doc = dict(doc)
+            cache_doc["rowid"] = r.get("rowid")
+            cache_rows.append(cache_doc)
+            if not changed:
+                done += 1
+                continue
+            pending.append((r.get("rowid"), json.dumps(doc)))
+            if len(pending) >= self.WIPE_BATCH:
+                self._wipe_flush(table, pending)
+                done += self.WIPE_BATCH
+                if progress:
+                    progress(done, total)
+        if pending:
+            self._wipe_flush(table, pending)
+            done += len(pending)
+        if progress:
+            progress(total, total)
+        return total, cache_rows
+
+    def _wipe_ops(self, selected, progress=None):
+        """Execute the selected wipe operations.
+
+        Returns ``(results, failed)`` where ``results`` is a list of
+        ``(label, status, detail)``; ``progress(kind, label, payload)`` is
+        called as work advances. CLEAR statements run first (they are fast and
+        idempotent) and are committed before the slower field-zeroing pass, so
+        an interrupted reset still leaves the transaction tables empty.
+        """
+        results = []
+        failed = 0
+        cache_updates = {}      # table -> (count, max_rowid, cache_rows) or None
+        clears = [it for it in selected if it[1].get("type") == "clear"]
+        updates = [it for it in selected if it[1].get("type") == "update"]
+
+        # Remove missing tables from the plan - a single absent table used to
+        # fail the transaction and roll back everything else.
+        runnable = []
+        for label, op in clears:
+            if not self._table_exists(op["table"]):
+                results.append((label, "skip", "no such table"))
+                continue
+            runnable.append((label, op))
+
+        use_tx = False
+        if runnable:
+            try:
+                if all(hasattr(self.db, m) for m in ("begin", "commit", "rollback")):
+                    self.db.begin()
+                    use_tx = True
+            except Exception as e:
+                self._log(e, context="wipe begin")
+                use_tx = False
+        for label, op in runnable:
+            try:
+                self.db.execute(f'DELETE FROM "{op["table"]}"')
+                cache_updates[op["table"]] = None
+                results.append((label, "OK", ""))
+            except Exception as e:
+                failed += 1
+                results.append((label, "FAIL", str(e)[:120]))
+                self._log(e, context=f'wipe clear {op["table"]}')
+        if use_tx:
+            try:
+                if failed:
+                    self.db.rollback()
+                    # keep going: the field pass below still has to run
+                else:
+                    self.db.commit()
+            except Exception as e:
+                self._log(e, context="wipe clear commit")
+
+        for label, op in updates:
+            table = op["table"]
+            if not self._table_exists(table):
+                results.append((label, "skip", "no such table"))
+                continue
+            try:
+                total, cache_rows = self._wipe_update_table(
+                    table, op.get("sets", {}),
+                    progress=(lambda done, tot, _l=label: progress and
+                              progress("rows", _l, (done, tot))))
+                results.append((label, "OK", f"{total} rows"))
+                max_id = max((d.get("rowid") or 0 for d in cache_rows),
+                             default=0)
+                cache_updates[table] = (total, max_id, cache_rows)
+            except Exception as e:
+                failed += 1
+                results.append((label, "FAIL", str(e)[:120]))
+                self._log(e, context=f'wipe update {table}')
+        self._refresh_lookup_cache(cache_updates)
+        return results, failed
+
+    def _drop_lookup_cache_after_bulk_write(self):
+        """Invalidate the whole row cache after an import/reset.
+
+        A restore keeps COUNT(*) and MAX(rowid) unchanged, so the per-table
+        cache validation still passes and the listings would keep showing the
+        old values (the user reads that as "the restore/reset did nothing").
+        """
+        key = getattr(self, "_lookup_cache_key", "")
+        try:
+            if key:
+                lookup_cache.clear(key)
+        except Exception as exc:
+            self._log(exc, context="lookup cache clear")
+        lookups = getattr(self, "lookup_data", None)
+        if isinstance(lookups, dict):
+            lookups.clear()
+        lazy = getattr(self, "_lookup_lazy", None)
+        if lazy is not None:
+            try:
+                lazy.clear()
+            except Exception:
+                pass
+        self._lookups_dirty = True
+
+    def _refresh_lookup_cache(self, cache_updates: dict):
+        """Push a wipe into the row cache so listings stop showing old values.
+
+        The cache is validated by COUNT(*)/MAX(rowid); a reset changes neither,
+        so without this the Item Master kept painting the pre-reset on_hand
+        (the user sees "Reset did nothing" although the DB is zeroed). When the
+        new rows are known they are written straight back; clears drop the
+        cache entry.
+        """
+        key = getattr(self, "_lookup_cache_key", "")
+        if not key:
+            return
+        for table, payload in cache_updates.items():
+            try:
+                if payload is None:
+                    lookup_cache.invalidate(key, table)
+                else:
+                    count, max_rowid, rows = payload
+                    lookup_cache.save(key, table, count, max_rowid, rows)
+            except Exception as exc:
+                self._log(exc, context=f"wipe cache {table}")
+        lookups = getattr(self, "lookup_data", None)
+        if isinstance(lookups, dict):
+            for table in cache_updates:
+                lookups.pop(table, None)
+        lazy = getattr(self, "_lookup_lazy", None)
+        if lazy is not None:
+            try:
+                for table in cache_updates:
+                    lazy.discard(table)
+            except Exception:
+                pass
+        try:
+            self._lookups_dirty = True
+        except Exception:
+            pass
+
     def _execute_wipe(self, stdscr, items, checked):
         """Run selected wipe operations with progress display."""
         max_y, max_x = stdscr.getmaxyx()
-        box_w = min(60, max_x - 4)
+        box_w = min(66, max(30, max_x - 4))
         selected = [(label, op) for (label, op), chk
                      in zip(items, checked) if chk]
-        box_h = min(len(selected) + 6, max_y - 2)
+        box_h = min(len(selected) + 6, max(10, max_y - 2))
         by = max(0, (max_y - box_h) // 2)
         bx = max(0, (max_x - box_w) // 2)
         try:
             win = curses.newwin(box_h, box_w, by, bx)
-            win.border()
-            win.addstr(1, 2, "Wiping data...", curses.A_BOLD)
-            win.refresh()
+            win.keypad(True)
         except curses.error:
+            self._show_popup(stdscr, "Cannot open the reset window")
             return
 
-        row = 3
-        for label, op in selected:
-            status = "OK"
-            try:
-                if op["type"] == "clear":
-                    self.db.execute(f'DELETE FROM "{op["table"]}"')
-                elif op["type"] == "update":
-                    table = op["table"]
-                    sets = op["sets"]
-                    rows = self.db.query(
-                        f'SELECT rowid, data FROM "{table}"')
-                    for r in rows:
-                        doc = json.loads(r.get("data", "{}"))
-                        for fld, val in sets.items():
-                            try:
-                                doc[fld] = (float(val) if '.' in str(val)
-                                            else int(val))
-                            except ValueError:
-                                doc[fld] = val
-                        self.db.execute(
-                            f'UPDATE "{table}" SET data=? WHERE rowid=?',
-                            (json.dumps(doc), r["rowid"]))
-            except Exception as e:
-                status = "FAIL"
-                self._log(e, context=f"wipe {op['type']} {op.get('table')}")
+        # Status lines are kept in a list and repainted from scratch, with the
+        # per-table row counter on its own line. Nothing here may raise: an
+        # exception inside curses tears the whole TUI down (the old
+        # ``row = {3: 0}`` + ``row[0]`` bug closed the app mid-wipe).
+        body_h = max(1, box_h - 4)
+        status = []          # completed operations
+        counters = {}        # label -> row counter text
+        order = []           # labels in the order they started
 
-            if row < box_h - 2:
-                line = f"{status:4s} {label}"[:box_w - 4]
-                attr = curses.A_NORMAL
-                if status == "FAIL":
-                    attr = curses.A_BOLD
+        def refresh_win(header="Wiping data...", tail=""):
+            try:
+                win.erase()
+                win.border()
+                win.addstr(1, 2, header[:box_w - 4], curses.A_BOLD)
+            except curses.error:
+                return
+            lines = []
+            for label in order:
+                if label in counters:
+                    lines.append(counters[label])
+            lines.extend(status)
+            if tail:
+                lines.append(tail)
+            start = max(0, len(lines) - body_h)
+            for i, line in enumerate(lines[start:]):
                 try:
-                    win.addstr(row, 2, line, attr)
-                    win.refresh()
+                    win.addstr(2 + i, 2, line[:box_w - 4])
                 except curses.error:
                     pass
-                row += 1
+            try:
+                win.refresh()
+            except curses.error:
+                pass
 
+        def progress(kind, label, payload):
+            if kind != "rows":
+                return
+            done, total = payload
+            if label not in counters:
+                order.append(label)
+            counters[label] = f"     {label}  {done:,}/{total:,} rows"
+            refresh_win()
+
+        refresh_win()
         try:
-            win.addstr(min(row + 1, box_h - 2), 2, "Done. Press any key.",
-                       curses.A_BOLD)
-            win.refresh()
+            results, failed = self._wipe_ops(selected, progress=progress)
+        except Exception as exc:     # never let the TUI die on a wipe error
+            self._log(exc, context="wipe")
+            try:
+                refresh_win("Wipe FAILED", f"{type(exc).__name__}: {exc}"[:box_w - 4])
+                win.refresh()
+                stdscr.nodelay(False)
+                stdscr.getch()
+            except curses.error:
+                pass
+            return
+
+        for label, st, detail in results:
+            if st == "OK" and not detail:
+                status.append(f"{st:4s} {label}")
+            else:
+                status.append(f"{st:4s} {label}  {detail}")
+            counters.pop(label, None)
+        refresh_win("Wipe finished" if not failed else "Wipe finished with errors",
+                    (f"FAILED: {failed} operation(s) - see errors.log"
+                     if failed else "Done."))
+        try:
             stdscr.nodelay(False)
             stdscr.getch()
         except curses.error:
             pass
-        stdscr.touchwin()
-        stdscr.refresh()
-        # Reload lookup data
-        self.lookup_data = self._load_lookups()
+        try:
+            stdscr.touchwin()
+            stdscr.refresh()
+        except curses.error:
+            pass
+        # Reload lookup data so the listings reflect the wipe immediately.
+        try:
+            self.lookup_data = self._load_lookups()
+        except Exception as exc:
+            self._log(exc, context="wipe lookup reload")
 
     def _handle_workflow(self, stdscr, form_id: str, values: dict,
                          tab_data: dict, workflow: dict,
@@ -5596,7 +7101,8 @@ class ScriptRunner:
                 if compute_qty is not None:
                     ctx["vars"]["_compute_qty"] = compute_qty
                 executor = ScriptExecutor(self.db, scripts,
-                                         settings_fn=self.get_setting)
+                                         settings_fn=self.get_setting,
+                                         write_hook=self._cache_lookup_row)
                 script_ok_msg = executor.run(scripts[script_name], ctx)
 
                 # Show BOM Explosion results grid
@@ -5933,11 +7439,16 @@ class ScriptRunner:
                         (json.dumps(doc),))
 
     def run(self):
-        import locale
         try:
-            locale.setlocale(locale.LC_ALL, "")
-        except locale.Error:
-            pass
+            # Force a UTF-8 locale + console codepage 65001 so Unicode box
+            # drawing and Thai-side display never emit broken glyphs.
+            init_thai_locale()
+        except Exception:
+            try:
+                import locale
+                locale.setlocale(locale.LC_ALL, "")
+            except Exception:
+                pass
         try:
             if not self._console_startup_recovery():
                 return
@@ -5963,6 +7474,13 @@ class ScriptRunner:
                 self._startup_db_message())
         if not self.app["layouts"]:
             return
+        # Thai text lives in the common thai_name table (English
+        # description -> Thai), managed via Alt-L and System -> Thai
+        # Translations. The legacy per-record thai_memo auto-promotion is
+        # removed: it could pair leaked/collided rowid memos with this
+        # database's rows and poison the common table. Old memo rows stay
+        # in the database (still included in backups) but are no longer
+        # promoted automatically.
         first_layout = "main_menu" if "main_menu" in self.app["layouts"] else next(iter(self.app["layouts"]))
         current_layout = first_layout
         history = []  # navigation stack for ESC/back
@@ -6105,6 +7623,7 @@ class ScriptRunner:
                         break
                 parent_rid = None
                 save_failed = False
+                self._last_save_error = ""
                 is_new = not (self.edit_context and self.edit_context.get("rowid") is not None)
                 # Wrap entire save (header + details + ON SAVE) in one
                 # transaction so network drops don't leave partial state.
@@ -6208,11 +7727,16 @@ class ScriptRunner:
                 if save_failed:
                     # Header save failed: detail rows were skipped (parent_rid
                     # is None) and ON SAVE rules were skipped. Report the
-                    # failure honestly instead of showing "Save OK".
-                    self._show_message(
-                        stdscr,
-                        "Save FAILED: header record could not be written. "
-                        "Detail rows and ON-SAVE rules were not executed.")
+                    # failure honestly AND show the underlying database error —
+                    # the generic text alone is undiagnosable.
+                    msg = ("Save FAILED: header record could not be written.\n"
+                           "Detail rows and ON-SAVE rules were not executed.")
+                    detail = str(getattr(self, "_last_save_error", "") or "").strip()
+                    if detail:
+                        keep = [ln.strip() for ln in detail.splitlines()
+                                if ln.strip()][:4]
+                        msg += "\n\n" + "\n".join(keep)[:400]
+                    self._show_multiline_popup(stdscr, "Save FAILED", msg)
                 else:
                     self._lookups_dirty = True
                     self._show_save_ok(stdscr)
@@ -6288,6 +7812,8 @@ class ScriptRunner:
                         self.db.execute(
                             f'DELETE FROM "{table_name}" WHERE rowid = ?',
                             (rowid,))
+                        self._cache_lookup_row(table_name, rowid, None,
+                                               deleted=True)
                         self._lookups_dirty = True
                     except Exception as e:
                         self._log(e, context=f"delete-detail {table_name} rowid={rowid}")
@@ -6418,6 +7944,15 @@ class ScriptRunner:
                     continue
                 elif act_def["type"] == "delete_import_excel":
                     self._delete_imported_excel(stdscr)
+                    continue
+                elif act_def["type"] == "backup_export":
+                    self._open_backup_transfer(stdscr, "export")
+                    continue
+                elif act_def["type"] == "backup_import":
+                    self._open_backup_transfer(stdscr, "import")
+                    continue
+                elif act_def["type"] == "thai_translations":
+                    self._open_thai_descriptions(stdscr)
                     continue
                 elif act_def["type"] == "b2b_inbox":
                     self._open_b2b_inbox(stdscr)

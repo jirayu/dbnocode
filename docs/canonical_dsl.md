@@ -11,7 +11,8 @@ APP "Application Name" VERSION "1.0"
 DATASOURCE "database_name" ADAPTER "sqlite"
 ```
 
-Supported adapters are `sqlite`, `postgres`, and `firebird`.
+Supported adapters are `sqlite`, `postgres`, `firebird`, and `pyrodb`
+(a PyroDB-Go HTTP database; set `PYRODB_URL` / `PYRODB_DB`).
 
 ## Compact Forms
 

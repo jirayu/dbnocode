@@ -5,9 +5,19 @@ import time
 import re
 
 try:
-    from .thai_util import has_thai, strip_thai
+    from .thai_util import (has_thai, strip_thai, normalize_wch,
+                            is_unicode_char)
 except ImportError:  # direct-script execution
-    from thai_util import has_thai, strip_thai
+    from thai_util import (has_thai, strip_thai, normalize_wch,
+                           is_unicode_char)
+
+try:
+    from . import thai_tk as _thai_tk
+except Exception:
+    try:
+        import thai_tk as _thai_tk
+    except Exception:
+        _thai_tk = None  # tkinter unavailable — Thai keys stay inert
 
 # ── Windows modified-key keycodes ─────────────────────────────────────
 # windows-curses (PDCursesMod, Windows console) reports Ctrl+Insert and
@@ -531,6 +541,8 @@ class Grid:
         self.filter_mode = False
         self.filter_col = 0
         self.filter_edit_buffer = ""
+        # Free-text local search (matches any visible column)
+        self.search_text = ""
 
         # View indirection
         self._view_indices = list(range(len(self.data)))
@@ -621,6 +633,12 @@ class Grid:
             if col.filter_text:
                 indices = [i for i in indices if self._matches_filter(col, self.data[i])]
 
+        # Apply the free-text search (matches any visible column, locally)
+        term = str(getattr(self, "search_text", "") or "").strip().lower()
+        if term:
+            indices = [i for i in indices
+                       if self._matches_search(self.data[i], term)]
+
         # Apply sort
         if self.sort_column is not None and 0 <= self.sort_column < len(self.columns):
             col = self.columns[self.sort_column]
@@ -635,6 +653,38 @@ class Grid:
         else:
             self.row = 0
         self.ensure_visible()
+
+    def _matches_search(self, row_data: dict, term: str) -> bool:
+        """True when ``term`` appears in any visible column of the row."""
+        if not isinstance(row_data, dict):
+            return False
+        for col in self.columns:
+            if not col.visible:
+                continue
+            val = self._field_value(col, row_data)
+            if val is None:
+                continue
+            if term in str(val).lower():
+                return True
+            try:
+                if term in _numeric_format_number(val).lower():
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
+    def set_search(self, text: str):
+        """Apply (or clear) the local free-text search and rebuild the view."""
+        self.search_text = str(text or "").strip()
+        self.row = 0
+        self.scroll_offset = 0
+        self._rebuild_view()
+        if self.search_text:
+            self.set_status(
+                f"Search '{self.search_text}': {len(self._view_indices)} of "
+                f"{len(self.data)} row(s)")
+        else:
+            self.set_status("Search cleared")
 
     def _matches_filter(self, col, row_data):
         """Check if a row matches a column's filter."""
@@ -1765,11 +1815,41 @@ class Grid:
         self.edit_loop(col)
 
     def edit_loop(self, col):
+        def _thai_cell_edit():
+            # Alt-L — open the native Tk Thai editor for this cell (the
+            # only Thai entry point; typing Thai on the curses screen is
+            # ignored).
+            if col.numeric or _thai_tk is None:
+                return
+            val = _thai_tk.edit_via_key(self.stdscr, label=col.label,
+                                        current=self.edit_buffer)
+            if val is not None:
+                self.edit_buffer = val
+                self.edit_pos = len(val)
+
         while self.edit_mode:
             self.draw_edit_field()
-            k = self.stdscr.getch()
+            k = normalize_wch(self.stdscr.get_wch())
 
-            if k == 27:  # ESC — cancel
+            if is_unicode_char(k):
+                # Thai/Unicode keypress — ignored on screen (curses cannot
+                # display Thai, and the popup no longer auto-opens on
+                # typing). Alt-L below opens the Thai editor for the cell.
+                continue
+            if isinstance(k, str):
+                k = ord(k)  # ASCII printable — same codes getch() gave
+
+            if k == getattr(curses, "ALT_L", 428):
+                _thai_cell_edit()
+                continue
+
+            if k == 27:  # ESC — cancel (ESC then L = Alt-L fallback)
+                self.stdscr.nodelay(True)
+                nxt = self.stdscr.getch()
+                self.stdscr.nodelay(False)
+                if nxt in (ord('l'), ord('L')):
+                    _thai_cell_edit()
+                    continue
                 self.edit_mode = False
                 curses.curs_set(0)
                 return
@@ -1882,7 +1962,9 @@ class Grid:
             cursor_x = text_start + max(0, min(len(visible), cursor_in_visible))
             cursor_x = max(x, min(x + w - 1, cursor_x))
         else:
-            disp = self.edit_buffer
+            # Thai stripped from the edit display — combining marks render
+            # as separate cells; the buffer keeps the real Thai value.
+            disp = strip_thai(self.edit_buffer)
             if len(disp) > w:
                 disp = disp[-w:]
             cell_text = disp.ljust(w)
@@ -2076,7 +2158,7 @@ class Grid:
 
             # Search field
             sy = popup_y + 1
-            search_line = " Search: " + search
+            search_line = " Search: " + strip_thai(search)
             inner_w = frame_w - 2
             search_line = search_line[:inner_w].ljust(inner_w)
             self._safe_addstr(sy, first_x, V, border_attr)
@@ -2111,8 +2193,8 @@ class Grid:
                 self._safe_addstr(msg_y, msg_x, msg, curses.A_DIM)
 
             # Position cursor in search field
-            cursor_x = min(first_x + 1 + len(" Search: ") + len(search),
-                           last_x - 1)
+            cursor_x = min(first_x + 1 + len(" Search: ")
+                           + len(strip_thai(search)), last_x - 1)
             try:
                 self.stdscr.move(sy, cursor_x)
             except curses.error:
@@ -2121,7 +2203,24 @@ class Grid:
             self.stdscr.refresh()
 
             # === Input ===
-            k = self.stdscr.getch()
+            k = normalize_wch(self.stdscr.get_wch())
+
+            if is_unicode_char(k):
+                # Thai/Unicode keypress — ignored (Alt-L opens the Thai
+                # editor for the search text instead).
+                continue
+            if isinstance(k, str):
+                k = ord(k)  # ASCII printable — same codes getch() gave
+
+            if k == getattr(curses, "ALT_L", 428):
+                # Alt-L — Thai editor for the search text (only Thai entry)
+                if _thai_tk is not None:
+                    val = _thai_tk.edit_via_key(self.stdscr,
+                                                label="Search (Thai)",
+                                                current=search)
+                    if val is not None:
+                        search = val
+                continue
 
             if k == 27:  # ESC
                 curses.curs_set(0)
@@ -2259,7 +2358,7 @@ class Grid:
                 y = popup_y + 1 + ri
                 is_sel = (scroll + ri == selected)
                 attr = sel_attr if is_sel else normal_attr
-                txt = (" " + val)[:inner_w].ljust(inner_w)
+                txt = (" " + strip_thai(str(val)))[:inner_w].ljust(inner_w)
                 self._safe_addstr(y, lx, V, border_attr)
                 self._safe_addstr(y, lx + 1, txt, attr)
                 self._safe_addstr(y, rx, V, border_attr)
@@ -2283,15 +2382,37 @@ class Grid:
                 info = f" {selected + 1}/{len(filtered)} "
                 self._safe_addstr(popup_y + popup_h - 1, rx - len(info), info, border_attr)
 
-            # Title with search text
+            # Title with search text (Thai stripped — never drawn raw)
             if search:
-                title = f" {search}_ "
+                title = f" {strip_thai(search)}_ "
                 self._safe_addstr(popup_y, lx + 2, title[:inner_w - 2], header_attr)
 
             self.stdscr.refresh()
 
             # Input
-            k = self.stdscr.getch()
+            k = normalize_wch(self.stdscr.get_wch())
+
+            if is_unicode_char(k):
+                # Thai/Unicode keypress — ignored (Alt-L below opens the
+                # Thai editor for the search text instead).
+                continue
+            if isinstance(k, str):
+                k = ord(k)  # ASCII printable — same codes getch() gave
+
+            if k == getattr(curses, "ALT_L", 428):
+                # Alt-L — Thai editor (Enter there can add the text as a
+                # new custom dropdown value)
+                if _thai_tk is not None:
+                    val = _thai_tk.edit_via_key(self.stdscr,
+                                                label="New value (Thai)",
+                                                current=search)
+                    if val is not None:
+                        search = val
+                        selected = 0
+                        scroll = 0
+                continue
+            if isinstance(k, str):
+                k = ord(k)  # ASCII printable — same codes getch() gave
 
             if k == 27:
                 return None
@@ -2766,12 +2887,39 @@ class Grid:
         self._ensure_col_visible()
 
     def page_down(self):
+        """Scroll the view down one full page (Page Down).
+
+        The cursor keeps its screen line so the list pages like a document
+        (Textual/nocoder behaviour) instead of jumping the cursor to the
+        bottom row while the view moves a single line.
+        """
         total = len(self._view_indices)
-        self.row = min(self.row + self.visible_rows, total - 1) if total > 0 else 0
+        if total <= 0:
+            self.row = 0
+            return
+        step = max(1, self.visible_rows)
+        max_scroll = max(0, total - step)
+        if self.scroll_offset >= max_scroll:
+            self.row = total - 1      # already on the last page
+        else:
+            rel = self.row - self.scroll_offset
+            self.scroll_offset = min(self.scroll_offset + step, max_scroll)
+            self.row = min(self.scroll_offset + rel, total - 1)
         self.ensure_visible()
 
     def page_up(self):
-        self.row = max(0, self.row - self.visible_rows)
+        """Scroll the view up one full page (Page Up)."""
+        total = len(self._view_indices)
+        if total <= 0:
+            self.row = 0
+            return
+        step = max(1, self.visible_rows)
+        if self.scroll_offset <= 0:
+            self.row = 0
+        else:
+            rel = self.row - self.scroll_offset
+            self.scroll_offset = max(0, self.scroll_offset - step)
+            self.row = max(self.scroll_offset + rel, 0)
         self.ensure_visible()
 
     def go_home(self):

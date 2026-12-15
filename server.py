@@ -191,6 +191,19 @@ def _company_database_display(company):
         port = fb.get("port", 3050)
         db = fb.get("database", "")
         return f"firebird-docstore://{host}:{port}/{db}"
+    if adapter in ("pyrodb", "pyrodb_mongo"):
+        # PyroDB is its own server — show the real endpoint, not a local file.
+        scheme = "mongodb" if adapter == "pyrodb_mongo" else "http"
+        url = company.get("db_url") or ""
+        parsed = urlparse(url) if url else None
+        host = (company.get("host") or (parsed.hostname if parsed else "")
+                or "127.0.0.1")
+        port = (company.get("port") or (parsed.port if parsed else "")
+                or (27017 if adapter == "pyrodb_mongo" else 8087))
+        db = company.get("db_name") or ""
+        if not db and parsed:
+            db = (parsed.path or "").lstrip("/")
+        return f"{scheme}://{host}:{port}/{db}"
     return _resolve_sqlite_db_path(company)
 
 
@@ -498,6 +511,11 @@ def _connect_postgres_backend(company):
 def _connect_backend(company):
     """Open a backend DB connection for a served company."""
     adapter = _company_adapter(company)
+    if adapter in ("pyrodb", "pyrodb_mongo"):
+        # PyroDB speaks for itself; the Hrana proxy is never used for it.
+        raise ValueError(
+            "PyroDB is a database server - connect dbnocode to it directly "
+            f"({company.get('db_url') or 'http://host:8087'}), no proxy.")
     if adapter == "postgres":
         conn = _connect_postgres_backend(company)
         return conn, {"adapter": adapter}
@@ -1062,24 +1080,150 @@ def _server_thread(port, company, stop_event, name):
 
 # ── Company/Config Helpers ─────────────────────────────────────────────────
 
+def _config_search_dirs():
+    """Where a companies file may live, most specific first.
+
+    A frozen EXE is usually launched from Explorer, where the working
+    directory is not the project folder — so also look next to the EXE and in
+    the per-user data directory before giving up.
+    """
+    dirs = []
+    candidates = [os.getcwd()]
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(exe_dir)
+        parent = os.path.dirname(exe_dir)
+        if os.path.basename(parent).lower() == "dist":
+            # onedir build lives in <project>\dist\<name>\ — the project root
+            # (holding the real companies file) is one level above dist.
+            candidates.append(parent)
+            candidates.append(os.path.dirname(parent))
+        else:
+            candidates.append(parent)
+    candidates.append(DATA_DIR)
+    for directory in candidates:
+        if directory and directory not in dirs:
+            dirs.append(directory)
+    return dirs
+
+
 def find_companies_file():
-    """Find remote_connections.json or *_companies.json in current directory."""
-    if os.path.exists("remote_connections.json"):
-        return "remote_connections.json"
-    for f in sorted(os.listdir(".")):
-        if f.endswith("_companies.json"):
-            return f
-    if os.path.exists("company_server.json"):
-        return "company_server.json"
+    """Find remote_connections.json, *_companies.json, or settings.json."""
+    for directory in _config_search_dirs():
+        candidate = os.path.join(directory, "remote_connections.json")
+        if os.path.exists(candidate):
+            return candidate
+        try:
+            for f in sorted(os.listdir(directory)):
+                if f.endswith("_companies.json"):
+                    return os.path.join(directory, f)
+        except OSError:
+            pass
+        candidate = os.path.join(directory, "company_server.json")
+        if os.path.exists(candidate):
+            return candidate
+        # Nocoder-style settings.json with db_profiles array.
+        candidate = os.path.join(directory, "settings.json")
+        if os.path.exists(candidate):
+            try:
+                with open(candidate, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data.get("db_profiles"), list):
+                    return candidate
+            except (json.JSONDecodeError, OSError):
+                pass
     return None
+
+
+def _normalize_nocoder_profile(prof, server_url=""):
+    """Convert a nocoder-style profile to the server's company dict format.
+
+    Nocoder stores profiles with db_backend/db_host/db_port/db_transport
+    instead of adapter/db_url/db_name.
+    """
+    backend = str(prof.get("db_backend", "")).strip().lower()
+    transport = str(prof.get("db_transport", "")).strip().lower()
+    host = str(prof.get("db_host", "127.0.0.1")).strip() or "127.0.0.1"
+    port = prof.get("db_port", "")
+    db_name = str(prof.get("db_name", "")).strip()
+    user = str(prof.get("db_user", "")).strip()
+    password = str(prof.get("db_password", "")).strip()
+    charset = str(prof.get("db_charset", "")).strip()
+    company_name = str(prof.get("company", "")).strip() or db_name
+
+    result = {"company": company_name}
+    if prof.get("warehouse"):
+        result["warehouse"] = prof["warehouse"]
+
+    if backend == "pyrodb":
+        if transport == "mongo":
+            result["adapter"] = "pyrodb_mongo"
+            port = int(port or 27017)
+            result["db_url"] = f"mongodb://{host}:{port}"
+        else:
+            result["adapter"] = "pyrodb"
+            port = int(port or 8087)
+            result["db_url"] = f"http://{host}:{port}"
+        result["db_name"] = db_name or "app"
+        if password:
+            result["api_key"] = password
+    elif backend == "firebird":
+        result["adapter"] = "firebird"
+        result["db_url"] = f"fb://{host}:{int(port or 3050)}/{db_name}"
+        result["host"] = host
+        result["port"] = int(port or 3050)
+        result["database"] = db_name
+        result["user"] = user or "SYSDBA"
+        result["password"] = password or "masterkey"
+        if charset:
+            result["charset"] = charset
+    elif backend in ("postgresql", "postgres"):
+        result["adapter"] = "postgres"
+        result["host"] = host
+        result["port"] = int(port or 5432)
+        result["database"] = db_name
+        result["user"] = user or "postgres"
+        result["password"] = password
+    elif backend == "rethinkdb":
+        if server_url:
+            result["db_url"] = server_url.replace(
+                "http://", "ws://").replace("https://", "wss://")
+        else:
+            ws_port = int(port or 28015)
+            result["db_url"] = f"ws://{host}:{ws_port}"
+        if password:
+            result["access_password"] = password
+        result["db_name"] = db_name
+    else:
+        result["db_name"] = db_name
+
+    return result
 
 
 def load_companies(path):
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return []
+    # Native format: a plain list of company dicts.
+    if isinstance(data, list):
+        return data
+    # Nocoder format: { "db_profiles": [...], "db_active_profile_id": "..." }
+    profiles = data.get("db_profiles")
+    if isinstance(profiles, list):
+        active_id = data.get("db_active_profile_id", "")
+        server_url = data.get("server_url", "")
+        companies = []
+        for prof in profiles:
+            if not isinstance(prof, dict):
+                continue
+            company = _normalize_nocoder_profile(prof, server_url)
+            if prof.get("id") == active_id:
+                company["active"] = True
+            companies.append(company)
+        return companies
+    return []
 
 
 def save_companies(path, companies):
@@ -1118,8 +1262,16 @@ def probe_server(db_url):
 
 
 def get_remote_companies(companies):
+    """Companies this proxy can serve (WebSocket backends).
+
+    PyroDB / PyroDB-Mongo companies are deliberately excluded: PyroDB is a
+    database *server* already, so dbnocode connects to it directly
+    (http://…:8087 or mongodb://…:27017). Proxying it would only try to
+    re-bind the port PyroDB already owns.
+    """
     return [(i, c) for i, c in enumerate(companies)
-            if c.get("db_url", "").startswith("ws")]
+            if c.get("db_url", "").startswith("ws")
+            and _company_adapter(c) not in ("pyrodb", "pyrodb_mongo")]
 
 
 # ── Start / Stop ───────────────────────────────────────────────────────────
@@ -1131,6 +1283,14 @@ def start_server(company_name, db_url=None):
         db_url = company.get("db_url", "")
     else:
         company = {"company": company_name, "db_url": db_url}
+
+    if _company_adapter(company) in ("pyrodb", "pyrodb_mongo"):
+        _log(f"  {company_name}: PyroDB is a server - dbnocode connects to "
+             f"{db_url} directly, no proxy needed")
+        _log_activity(company_name, "INFO",
+                      "PyroDB is accessed directly; nothing to start")
+        return False
+
     port = parse_port(db_url)
 
     if port in _running_servers:
@@ -1206,7 +1366,10 @@ def show_status(companies):
     for c in companies:
         name = c.get("company", "")
         db = _company_database_display(c)
-        if c.get("db_url", "").startswith("ws"):
+        if _company_adapter(c) in ("pyrodb", "pyrodb_mongo"):
+            port = "-"
+            status = "DIRECT"
+        elif c.get("db_url", "").startswith("ws"):
             port = str(parse_port(c["db_url"]))
             up = probe_server(c["db_url"])
             managed = parse_port(c["db_url"]) in _running_servers
@@ -1237,11 +1400,25 @@ class ServerManagerGUI:
         self.companies = _filter_companies(companies)
         self.root = tk.Tk()
         self.root.title("dbnocode SQL Server Manager")
-        self.root.geometry("850x520")
+        # Explicit position (+100+100) prevents off-screen placement in
+        # PyInstaller --onefile bundles on Windows 11.
+        self.root.geometry("850x520+100+100")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.minsize(700, 400)
         self._build_ui()
+        self.root.update_idletasks()
+        self._refreshing = False
+        self._pending_refresh = None
+        self._last_probe = 0.0
         self._refresh()
+        # Worker threads publish results; this pump applies them on the Tk
+        # thread (also drives the 3-second auto-refresh).
+        self.root.after(100, self._pump_updates)
+        # Ensure window is in normal state (not minimized/withdrawn)
+        self.root.state("normal")
+        self.root.deiconify()
+        self.root.lift()
+        self.root.update()
 
     def _build_ui(self):
         root = self.root
@@ -1370,65 +1547,126 @@ class ServerManagerGUI:
                  anchor="w", padx=10, pady=2).pack(side="left")
 
     def _refresh(self, event=None):
+        """Start a background probe; the UI is updated by _pump_updates().
+
+        Tk calls from a worker thread are only safe once mainloop() is
+        running, and __init__ starts the first probe before that — so the
+        worker never touches Tk, it just publishes the result.
+        """
+        if getattr(self, "_refreshing", False):
+            return
+        self._refreshing = True
         self._refresh_gen = getattr(self, '_refresh_gen', 0) + 1
         my_gen = self._refresh_gen
 
         def probe_and_update():
-            companies = _filter_companies(load_companies(self.companies_file))
-            remote = get_remote_companies(companies)
-            results = []
-            running_count = 0
-            for _, c in remote:
-                name = c.get("company", "")
-                ws_url = c.get("db_url", "")
-                db = _company_database_display(c)
-                port = str(parse_port(ws_url))
-                up = probe_server(ws_url)
-                managed = parse_port(ws_url) in _running_servers
-                if up and managed:
-                    status = "RUNNING"
-                    running_count += 1
-                elif up:
-                    status = "ONLINE"
-                else:
-                    status = "OFFLINE"
-                results.append((name, db, port, status, up, managed))
+            try:
+                companies = _filter_companies(
+                    load_companies(self.companies_file))
+                results = []
+                running_count = 0
+                proxies = []
+                for c in companies:
+                    name = c.get("company", "")
+                    ws_url = str(c.get("db_url") or "")
+                    db = _company_database_display(c)
+                    adapter = _company_adapter(c)
+                    if adapter in ("pyrodb", "pyrodb_mongo"):
+                        # PyroDB is a server of its own — listed so it can
+                        # be edited/deleted, but nothing to start here.
+                        results.append({"company": dict(c), "name": name,
+                                        "db": db, "port": "-",
+                                        "status": "DIRECT", "up": False,
+                                        "managed": False, "kind": "direct"})
+                    elif not ws_url.startswith("ws"):
+                        results.append({"company": dict(c), "name": name,
+                                        "db": db, "port": "-",
+                                        "status": "LOCAL", "up": False,
+                                        "managed": False, "kind": "local"})
+                    else:
+                        proxies.append((c, name, db, ws_url))
 
-            def update_ui():
-                if my_gen != self._refresh_gen:
-                    return
-                self.companies = companies
-                for item in self.tree.get_children():
-                    self.tree.delete(item)
-                for name, db, port, status, up, managed in results:
-                    tag = "running" if (up and managed) else (
-                        "online" if up else "offline")
-                    self.tree.insert("", "end",
-                                     values=(name, db, port, status),
-                                     tags=(tag,))
-                self.tree.tag_configure("running", foreground="#27ae60")
-                self.tree.tag_configure("online", foreground="#3498db")
-                self.tree.tag_configure("offline", foreground="#999999")
-                total = len(results)
-                self.status_var.set(
-                    f"  Config: {self.companies_file}  |  "
-                    f"Servers: {running_count}/{total} running  |  "
-                    f"Data: {DATA_DIR}")
-
-            self.root.after(0, update_ui)
-
-            if hasattr(self, '_refresh_timer'):
-                try:
-                    self.root.after_cancel(self._refresh_timer)
-                except Exception:
-                    pass
-            self._refresh_timer = self.root.after(3000, self._refresh)
+                # Probe every proxy in parallel: an unreachable host costs a
+                # full socket timeout, and doing that serially left the list
+                # empty for many seconds after startup.
+                ups = []
+                if proxies:
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        ups = list(pool.map(
+                            lambda item: probe_server(item[3]), proxies))
+                for (c, name, db, ws_url), up in zip(proxies, ups):
+                    port = parse_port(ws_url)
+                    managed = port in _running_servers
+                    if up and managed:
+                        status = "RUNNING"
+                        running_count += 1
+                    elif up:
+                        status = "ONLINE"
+                    else:
+                        status = "OFFLINE"
+                    results.append({"company": dict(c), "name": name,
+                                    "db": db, "port": str(port),
+                                    "status": status, "up": up,
+                                    "managed": managed, "kind": "proxy"})
+                self._pending_refresh = (my_gen, companies, results,
+                                         running_count)
+            except Exception:
+                self._pending_refresh = None
+            finally:
+                self._refreshing = False
 
         threading.Thread(target=probe_and_update, daemon=True).start()
+
+    def _pump_updates(self):
+        """Run on the Tk thread: apply finished probes and auto-refresh."""
+        try:
+            pending = getattr(self, "_pending_refresh", None)
+            if pending:
+                self._pending_refresh = None
+                gen, companies, results, running_count = pending
+                if gen == self._refresh_gen:
+                    self._apply_refresh(companies, results, running_count)
+            if time.time() - getattr(self, "_last_probe", 0) >= 3.0:
+                self._last_probe = time.time()
+                self._refresh()
+        finally:
+            try:
+                if self.root.winfo_exists():
+                    self.root.after(200, self._pump_updates)
+            except Exception:
+                pass
+
+    def _apply_refresh(self, companies, results, running_count):
+        self.companies = companies
+        self._row_companies = [r["company"] for r in results]
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for idx, r in enumerate(results):
+            tag = "running" if (r["up"] and r["managed"]) else (
+                "online" if r["up"] else "offline")
+            self.tree.insert("", "end", iid=str(idx),
+                             values=(r["name"], r["db"], r["port"],
+                                     r["status"]),
+                             tags=(tag,))
+        self.tree.tag_configure("running", foreground="#27ae60")
+        self.tree.tag_configure("online", foreground="#3498db")
+        self.tree.tag_configure("offline", foreground="#999999")
+        proxied = sum(1 for r in results if r["kind"] == "proxy")
+        self.status_var.set(
+            f"  Config: {self.companies_file}  |  "
+            f"Proxied: {running_count}/{proxied} running  |  "
+            f"{len(results)} companies  |  Data: {DATA_DIR}")
 
     def _on_double_click(self, event):
         info = self._get_selected()
         if not info:
+            return
+        if not self._is_proxy(info):
+            kind = ("PyroDB is a server — accessed directly"
+                    if _company_adapter(info) in ("pyrodb", "pyrodb_mongo")
+                    else "no WebSocket endpoint — used directly")
+            self.status_var.set(f"  {info['company']}: {kind}")
             return
         port = parse_port(info["db_url"])
         managed = port in _running_servers
@@ -1521,20 +1759,32 @@ class ServerManagerGUI:
                                    "Please select a company first.",
                                    parent=self.root)
             return None
-        item = self.tree.item(sel[0])
-        values = item["values"]
-        if not values:
-            return None
-        match = next((c for c in self.companies
-                      if c.get("company") == values[0]
-                      and parse_port(c.get("db_url", "")) == int(values[2])), None)
-        if match:
-            return dict(match)
-        return {"company": values[0], "db_url": ""}
+        rows = getattr(self, "_row_companies", [])
+        try:
+            idx = int(sel[0])
+        except (TypeError, ValueError):
+            idx = -1
+        if 0 <= idx < len(rows):
+            return dict(rows[idx])
+        return None
+
+    @staticmethod
+    def _is_proxy(info):
+        return str((info or {}).get("db_url") or "").startswith("ws")
 
     def _start_selected(self):
         info = self._get_selected()
         if info:
+            if _company_adapter(info) in ("pyrodb", "pyrodb_mongo"):
+                self.status_var.set(
+                    f"  {info['company']}: PyroDB is accessed directly — "
+                    f"nothing to start")
+                return
+            if not self._is_proxy(info):
+                self.status_var.set(
+                    f"  {info['company']}: no WebSocket endpoint — used "
+                    f"directly, nothing to start")
+                return
             self.status_var.set(f"  Starting {info['company']}...")
             def work():
                 try:
@@ -1550,6 +1800,9 @@ class ServerManagerGUI:
     def _stop_selected(self):
         info = self._get_selected()
         if info:
+            if not self._is_proxy(info):
+                self.status_var.set(f"  {info['company']}: nothing to stop")
+                return
             self.status_var.set(f"  Stopping {info['company']}...")
             def work():
                 stop_server(info)
@@ -1621,115 +1874,156 @@ class ServerManagerGUI:
         adapter_var = tk.StringVar(value=adapter_default)
         adapter_box = ttk.Combobox(
             form_frame, textvariable=adapter_var,
-            values=["sqlite", "postgres", "firebird"],
+            values=["sqlite", "postgres", "firebird",
+                    "pyrodb", "pyrodb_mongo"],
             state="readonly", width=37, font=("Segoe UI", 10))
         adapter_box.pack(**pad)
 
-        tk.Label(form_frame, text="WebSocket Host / IP:",
+        # -- Common fields (WebSocket + Access Password) --
+        ws_frame = tk.Frame(form_frame)
+        tk.Label(ws_frame, text="WebSocket Host / IP:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         host_var = tk.StringVar(value=ws_host_default)
-        tk.Entry(form_frame, textvariable=host_var, **entry_kw).pack(**pad)
-
-        tk.Label(form_frame, text="WebSocket Port (e.g. 8081):",
+        tk.Entry(ws_frame, textvariable=host_var, **entry_kw).pack(**pad)
+        tk.Label(ws_frame, text="WebSocket Port (e.g. 8081):",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         port_var = tk.StringVar(value=ws_port_default)
-        tk.Entry(form_frame, textvariable=port_var, **entry_kw).pack(**pad)
+        tk.Entry(ws_frame, textvariable=port_var, **entry_kw).pack(**pad)
 
-        tk.Label(form_frame, text="SQLite File / DB Name:",
+        # -- SQLite fields --
+        sqlite_frame = tk.Frame(form_frame)
+        tk.Label(sqlite_frame, text="SQLite File / DB Name:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         dbname_var = tk.StringVar(value=company.get("db_file", "") or company.get("db_name", ""))
-        dbname_entry = tk.Entry(form_frame, textvariable=dbname_var, **entry_kw)
-        dbname_entry.pack(**pad)
+        tk.Entry(sqlite_frame, textvariable=dbname_var, **entry_kw).pack(**pad)
 
-        tk.Label(form_frame,
+        # -- Access password (shared by sqlite/postgres/firebird) --
+        access_frame = tk.Frame(form_frame)
+        tk.Label(access_frame,
                  text="Access Password (clients must supply it; empty = none):",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         access_var = tk.StringVar(value=company.get("access_password", ""))
-        access_entry = tk.Entry(form_frame, textvariable=access_var,
-                                show="*", **entry_kw)
-        access_entry.pack(**pad)
+        tk.Entry(access_frame, textvariable=access_var,
+                 show="*", **entry_kw).pack(**pad)
 
-        tk.Label(form_frame, text="Postgres Host / IP:",
+        # -- Postgres fields --
+        pg_frame = tk.Frame(form_frame)
+        tk.Label(pg_frame, text="Postgres Host / IP:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         pg_host_var = tk.StringVar(value=company.get("host", "localhost"))
-        pg_host_entry = tk.Entry(form_frame, textvariable=pg_host_var, **entry_kw)
-        pg_host_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Postgres Port:",
+        tk.Entry(pg_frame, textvariable=pg_host_var, **entry_kw).pack(**pad)
+        tk.Label(pg_frame, text="Postgres Port:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         pg_port_var = tk.StringVar(value=str(company.get("port", 5432)))
-        pg_port_entry = tk.Entry(form_frame, textvariable=pg_port_var, **entry_kw)
-        pg_port_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Postgres Database:",
+        tk.Entry(pg_frame, textvariable=pg_port_var, **entry_kw).pack(**pad)
+        tk.Label(pg_frame, text="Postgres Database:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         pg_db_var = tk.StringVar(value=company.get("database", "") or company.get("db_name", ""))
-        pg_db_entry = tk.Entry(form_frame, textvariable=pg_db_var, **entry_kw)
-        pg_db_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Postgres User:",
+        tk.Entry(pg_frame, textvariable=pg_db_var, **entry_kw).pack(**pad)
+        tk.Label(pg_frame, text="Postgres User:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         pg_user_var = tk.StringVar(value=company.get("user", ""))
-        pg_user_entry = tk.Entry(form_frame, textvariable=pg_user_var, **entry_kw)
-        pg_user_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Postgres Password:",
+        tk.Entry(pg_frame, textvariable=pg_user_var, **entry_kw).pack(**pad)
+        tk.Label(pg_frame, text="Postgres Password:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         pg_pwd_var = tk.StringVar(value=company.get("password", ""))
-        pg_pwd_entry = tk.Entry(form_frame, textvariable=pg_pwd_var, show="*", **entry_kw)
-        pg_pwd_entry.pack(**pad)
+        tk.Entry(pg_frame, textvariable=pg_pwd_var, show="*", **entry_kw).pack(**pad)
 
+        # -- Firebird fields --
+        fb_frame = tk.Frame(form_frame)
         fb_defaults = _fb_config_from_company(company)
-
-        tk.Label(form_frame, text="Firebird Host / IP:",
+        tk.Label(fb_frame, text="Firebird Host / IP:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         fb_host_var = tk.StringVar(value=fb_defaults.get("host", "localhost"))
-        fb_host_entry = tk.Entry(form_frame, textvariable=fb_host_var, **entry_kw)
-        fb_host_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Firebird Port:",
+        tk.Entry(fb_frame, textvariable=fb_host_var, **entry_kw).pack(**pad)
+        tk.Label(fb_frame, text="Firebird Port:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         fb_port_var = tk.StringVar(value=str(fb_defaults.get("port", 3050)))
-        fb_port_entry = tk.Entry(form_frame, textvariable=fb_port_var, **entry_kw)
-        fb_port_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Firebird Database Path:",
+        tk.Entry(fb_frame, textvariable=fb_port_var, **entry_kw).pack(**pad)
+        tk.Label(fb_frame, text="Firebird Database Path:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         fb_db_var = tk.StringVar(value=fb_defaults.get("database", ""))
-        fb_db_entry = tk.Entry(form_frame, textvariable=fb_db_var, **entry_kw)
-        fb_db_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Firebird User:",
+        tk.Entry(fb_frame, textvariable=fb_db_var, **entry_kw).pack(**pad)
+        tk.Label(fb_frame, text="Firebird User:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         fb_user_var = tk.StringVar(value=fb_defaults.get("user", "sysdba"))
-        fb_user_entry = tk.Entry(form_frame, textvariable=fb_user_var, **entry_kw)
-        fb_user_entry.pack(**pad)
-
-        tk.Label(form_frame, text="Firebird Password:",
+        tk.Entry(fb_frame, textvariable=fb_user_var, **entry_kw).pack(**pad)
+        tk.Label(fb_frame, text="Firebird Password:",
                  font=("Segoe UI", 10)).pack(fill="x", **pad)
         fb_pwd_var = tk.StringVar(value=fb_defaults.get("password", "masterkey"))
-        fb_pwd_entry = tk.Entry(form_frame, textvariable=fb_pwd_var, show="*", **entry_kw)
-        fb_pwd_entry.pack(**pad)
+        tk.Entry(fb_frame, textvariable=fb_pwd_var, show="*", **entry_kw).pack(**pad)
+
+        # -- PyroDB fields --
+        pyro_frame = tk.Frame(form_frame)
+        pyro_defaults = {}
+        if _company_adapter(company) in ("pyrodb", "pyrodb_mongo"):
+            pyro_defaults = dict(company)
+            if not pyro_defaults.get("host") and pyro_defaults.get("db_url"):
+                _pyro_parsed = urlparse(pyro_defaults["db_url"])
+                pyro_defaults.setdefault("host",
+                                         _pyro_parsed.hostname or "127.0.0.1")
+                pyro_defaults.setdefault(
+                    "port", _pyro_parsed.port or (
+                        27017 if adapter_default == "pyrodb_mongo" else 8087))
+        tk.Label(pyro_frame, text="PyroDB Host / IP:",
+                 font=("Segoe UI", 10)).pack(fill="x", **pad)
+        pyro_host_var = tk.StringVar(
+            value=pyro_defaults.get("host", "127.0.0.1"))
+        tk.Entry(pyro_frame, textvariable=pyro_host_var, **entry_kw).pack(**pad)
+        tk.Label(pyro_frame, text="PyroDB Port (HTTP=8087, Mongo=27017):",
+                 font=("Segoe UI", 10)).pack(fill="x", **pad)
+        pyro_port_var = tk.StringVar(
+            value=str(pyro_defaults.get("port", "8087")))
+        tk.Entry(pyro_frame, textvariable=pyro_port_var, **entry_kw).pack(**pad)
+        tk.Label(pyro_frame, text="PyroDB Database Name:",
+                 font=("Segoe UI", 10)).pack(fill="x", **pad)
+        pyro_db_var = tk.StringVar(
+            value=pyro_defaults.get("db_name", ""))
+        tk.Entry(pyro_frame, textvariable=pyro_db_var, **entry_kw).pack(**pad)
+        tk.Label(pyro_frame, text="PyroDB API Key (empty = no auth):",
+                 font=("Segoe UI", 10)).pack(fill="x", **pad)
+        pyro_key_var = tk.StringVar(
+            value=pyro_defaults.get("api_key", ""))
+        tk.Entry(pyro_frame, textvariable=pyro_key_var, show="*",
+                 **entry_kw).pack(**pad)
 
         active_var = tk.BooleanVar(value=company.get("active", False))
-        tk.Checkbutton(form_frame, text="Active", variable=active_var,
-                       font=("Segoe UI", 10)).pack(anchor="w", **pad)
+        active_check = tk.Checkbutton(form_frame, text="Active",
+                                      variable=active_var,
+                                      font=("Segoe UI", 10))
 
         btn_frame = tk.Frame(dialog)
         btn_frame.pack(fill="x", pady=10)
 
+        # Adapter-specific frames: show only the relevant section.
+        _adapter_frames = {
+            "sqlite":       [ws_frame, sqlite_frame, access_frame],
+            "postgres":     [ws_frame, pg_frame, access_frame],
+            "firebird":     [ws_frame, fb_frame, access_frame],
+            "pyrodb":       [pyro_frame],
+            "pyrodb_mongo": [pyro_frame],
+        }
+        _all_frames = [ws_frame, sqlite_frame, access_frame,
+                       pg_frame, fb_frame, pyro_frame]
+
         def refresh_fields(*_args):
             mode = adapter_var.get().strip().lower()
-            is_pg = mode == "postgres"
-            is_fb = mode == "firebird"
-            sqlite_state = "normal" if mode == "sqlite" else "disabled"
-            pg_state = "normal" if is_pg else "disabled"
-            fb_state = "normal" if is_fb else "disabled"
-            dbname_entry.configure(state=sqlite_state)
-            for widget in (pg_host_entry, pg_port_entry, pg_db_entry, pg_user_entry, pg_pwd_entry):
-                widget.configure(state=pg_state)
-            for widget in (fb_host_entry, fb_port_entry, fb_db_entry, fb_user_entry, fb_pwd_entry):
-                widget.configure(state=fb_state)
+            visible = _adapter_frames.get(mode, _adapter_frames["sqlite"])
+            # Re-pack everything in order: pack(before=...) fails with
+            # TclError while active_check is not managed yet, which used to
+            # abort the dialog right after the adapter combobox (all fields
+            # stayed invisible).
+            for frame in _all_frames:
+                frame.pack_forget()
+            active_check.pack_forget()
+            for frame in visible:
+                frame.pack(fill="x", **pad)
+            active_check.pack(anchor="w", **pad)
+            if mode == "pyrodb_mongo" and pyro_port_var.get() == "8087":
+                pyro_port_var.set("27017")
+            elif mode == "pyrodb" and pyro_port_var.get() == "27017":
+                pyro_port_var.set("8087")
+            _sync_scroll_region()
 
         adapter_box.bind("<<ComboboxSelected>>", refresh_fields)
         refresh_fields()
@@ -1741,24 +2035,34 @@ class ServerManagerGUI:
             ws_host = host_var.get().strip() or "localhost"
             ws_port = port_var.get().strip()
             adapter = adapter_var.get().strip().lower() or "sqlite"
-            if not name or not ws_port:
+            if not name:
                 messagebox.showwarning("Input Required",
-                                       "Company name and port are required.",
+                                       "Company name is required.",
                                        parent=dialog)
                 return
-            try:
-                int(ws_port)
-            except ValueError:
-                messagebox.showwarning("Invalid Port",
-                                       "WebSocket port must be a number.",
-                                       parent=dialog)
-                return
+            if adapter not in ("pyrodb", "pyrodb_mongo"):
+                if not ws_port:
+                    messagebox.showwarning(
+                        "Input Required",
+                        "WebSocket port is required.",
+                        parent=dialog)
+                    return
+                try:
+                    int(ws_port)
+                except ValueError:
+                    messagebox.showwarning("Invalid Port",
+                                           "WebSocket port must be a number.",
+                                           parent=dialog)
+                    return
             entry = {
                 "company": name,
-                "db_url": f"ws://{ws_host}:{ws_port}",
                 "active": active_var.get(),
-                "access_password": access_var.get(),
             }
+            if company.get("warehouse"):
+                entry["warehouse"] = company["warehouse"]
+            if adapter not in ("pyrodb", "pyrodb_mongo"):
+                entry["db_url"] = f"ws://{ws_host}:{ws_port}"
+                entry["access_password"] = access_var.get()
             if adapter == "postgres":
                 pg_host = pg_host_var.get().strip() or "localhost"
                 pg_port = pg_port_var.get().strip() or "5432"
@@ -1809,6 +2113,38 @@ class ServerManagerGUI:
                     "user": fb_user,
                     "password": fb_pwd_var.get() or "masterkey",
                 })
+            elif adapter in ("pyrodb", "pyrodb_mongo"):
+                pyro_host = pyro_host_var.get().strip() or "127.0.0.1"
+                pyro_port = pyro_port_var.get().strip()
+                pyro_db = pyro_db_var.get().strip()
+                default_port = "27017" if adapter == "pyrodb_mongo" else "8087"
+                pyro_port = pyro_port or default_port
+                try:
+                    int(pyro_port)
+                except ValueError:
+                    messagebox.showwarning("Invalid Port",
+                                           "PyroDB port must be a number.",
+                                           parent=dialog)
+                    return
+                if not pyro_db:
+                    messagebox.showwarning("Input Required",
+                                           "PyroDB database name is required.",
+                                           parent=dialog)
+                    return
+                if adapter == "pyrodb_mongo":
+                    db_url = f"mongodb://{pyro_host}:{pyro_port}"
+                else:
+                    db_url = f"http://{pyro_host}:{pyro_port}"
+                entry.update({
+                    "adapter": adapter,
+                    "db_url": db_url,
+                    "db_name": pyro_db,
+                    "host": pyro_host,
+                    "port": int(pyro_port),
+                })
+                api_key = pyro_key_var.get().strip()
+                if api_key:
+                    entry["api_key"] = api_key
             else:
                 dbname = dbname_var.get().strip()
                 if dbname:
@@ -1942,7 +2278,7 @@ def interactive_menu(companies_file, companies):
         elif choice == "5":
             try:
                 name = input("  Company name: ").strip()
-                adapter = input("  Adapter [sqlite/postgres/firebird] (default sqlite): ").strip().lower() or "sqlite"
+                adapter = input("  Adapter [sqlite/postgres/firebird/pyrodb/pyrodb_mongo] (default sqlite): ").strip().lower() or "sqlite"
                 host = input("  WebSocket host (default localhost): ").strip() or "localhost"
                 port = input("  WebSocket port (e.g. 8081): ").strip()
                 access_pwd = input("  Access password (optional, empty = none): ").strip()
@@ -1983,6 +2319,25 @@ def interactive_menu(companies_file, companies):
                             "user": fb_user,
                             "password": fb_pwd,
                         })
+                    elif adapter in ("pyrodb", "pyrodb_mongo"):
+                        pyro_host = input("  PyroDB host (default 127.0.0.1): ").strip() or "127.0.0.1"
+                        default_port = "27017" if adapter == "pyrodb_mongo" else "8087"
+                        pyro_port = input(f"  PyroDB port (default {default_port}): ").strip() or default_port
+                        pyro_db = input("  PyroDB database name: ").strip()
+                        pyro_key = input("  PyroDB API key (empty = none): ").strip()
+                        if adapter == "pyrodb_mongo":
+                            pyro_url = f"mongodb://{pyro_host}:{pyro_port}"
+                        else:
+                            pyro_url = f"http://{pyro_host}:{pyro_port}"
+                        entry.update({
+                            "adapter": adapter,
+                            "db_url": pyro_url,
+                            "db_name": pyro_db,
+                            "host": pyro_host,
+                            "port": int(pyro_port),
+                        })
+                        if pyro_key:
+                            entry["api_key"] = pyro_key
                     companies.append(entry)
                     save_companies(companies_file, companies)
                     print(f"  Added: {name} on {db_url}")
@@ -2024,7 +2379,18 @@ def run_foreground(companies_file):
 def main():
     companies_file = find_companies_file()
     if not companies_file:
-        companies_file = "remote_connections.json"
+        # Prefer the folder next to a frozen EXE, then the per-user data dir;
+        # the working directory may be read-only (Program Files) or unrelated.
+        base = DATA_DIR
+        if getattr(sys, "frozen", False):
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            if os.access(exe_dir, os.W_OK):
+                base = exe_dir
+        try:
+            os.makedirs(base, exist_ok=True)
+        except OSError:
+            base = "."
+        companies_file = os.path.join(base, "remote_connections.json")
         companies = [
             {"company": "Default", "db_url": "ws://localhost:8081",
              "active": True, "adapter": _ADAPTER_FILTER or "sqlite"}
@@ -2061,10 +2427,59 @@ def main():
             sys.exit(1)
         global _quiet
         _quiet = True
-        if hide_console and IS_WINDOWS:
-            _kernel32.FreeConsole()
-        gui = ServerManagerGUI(companies_file, companies)
-        gui.run()
+        # Diagnostic log for PyInstaller window-visibility debugging
+        _diag_path = os.path.join(DATA_DIR, "dbnocode-server-diag.log")
+        os.makedirs(DATA_DIR, exist_ok=True)
+        def _diag(msg):
+            try:
+                with open(_diag_path, "a", encoding="utf-8") as _df:
+                    _df.write(f"{msg}\n")
+            except OSError:
+                pass
+        _diag(f"=== START {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+        _diag(f"sys.executable={sys.executable}")
+        _diag(f"getattr(sys,'_MEIPASS','none')={getattr(sys, '_MEIPASS', 'none')}")
+        _diag(f"HAS_TK={HAS_TK}")
+        # GUI mode owns the console when started from Explorer: close it so
+        # the user only sees the manager window (CLI modes keep their console).
+        if IS_WINDOWS and (hide_console or (show_gui and not cmd_args)):
+            try:
+                _kernel32.FreeConsole()
+            except Exception:
+                pass
+            try:
+                _devnull = open(os.devnull, "w", encoding="utf-8")
+                sys.stdout = _devnull
+                sys.stderr = _devnull
+            except OSError:
+                pass
+        try:
+            _diag("Creating ServerManagerGUI...")
+            gui = ServerManagerGUI(companies_file, companies)
+            _diag(f"GUI created. root.state={gui.root.state()}, geometry={gui.root.geometry()}")
+            _diag(f"wm_frame={gui.root.wm_frame()}")
+            _diag("Calling gui.run() (mainloop)...")
+            gui.run()
+        except Exception as _gui_exc:
+            import traceback
+            _msg = traceback.format_exc()
+            _log_path = os.path.join(DATA_DIR, "dbnocode-server-crash.log")
+            os.makedirs(DATA_DIR, exist_ok=True)
+            try:
+                with open(_log_path, "w", encoding="utf-8") as _f:
+                    _f.write(_msg)
+            except OSError:
+                pass
+            print(_msg, file=sys.stderr)
+            if HAS_TK:
+                try:
+                    _err_root = tk.Tk()
+                    _err_root.withdraw()
+                    messagebox.showerror("dbnocode-server crash", _msg[:1000])
+                    _err_root.destroy()
+                except Exception:
+                    pass
+            sys.exit(1)
         stop_all()
         return
 
@@ -2127,4 +2542,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as _exc:
+        import traceback
+        _crash = traceback.format_exc()
+        try:
+            with open("dbnocode-server-crash.log", "w", encoding="utf-8") as _f:
+                _f.write(_crash)
+        except OSError:
+            pass
+        print(_crash, file=sys.stderr)
+        sys.exit(1)

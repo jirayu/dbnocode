@@ -8,15 +8,25 @@ only at print time (tui/form_pdf.py renders it under the English value).
 Storage: a small `thai_memo` table created on demand in the app database
 through the adapter layer (works on SQLite / libSQL / Postgres / Firebird),
 with a JSON side file as fallback mirror when the DB is unavailable.
+
+The side mirror is PER-DATABASE (thai_memo_side.<db-tag>.json): memo keys
+are table:rowid:field and rowids only mean something inside ONE database.
+A single global mirror made memos leak across switched companies — a PO
+line in database B showed database A's Thai because the rowids collided.
+The DB itself remains the authoritative store; the mirror only matters
+when the DB is unreachable.
 """
 import datetime
+import hashlib
 import json
 import os
+import re
 
-_SIDE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "thai_memo_side.json")
+_SIDE_DIR = os.path.dirname(os.path.abspath(__file__))
+_LEGACY_SIDE_FILE = os.path.join(_SIDE_DIR, "thai_memo_side.json")
 
-_TABLE_OK = {}       # id(db) -> True/False (DDL attempted and succeeded?)
+_TABLE_OK = {}        # id(db) -> True/False (DDL attempted and succeeded?)
+_SIDE_TAG_OK = {}     # id(db) -> db tag string
 _MEMO_KEY_LEN = 150
 _THAI_LEN = 2000
 
@@ -26,30 +36,66 @@ def memo_key(table: str, rid, field: str) -> str:
     return f"{table}:{rid}:{field}"
 
 
-def _side_load() -> dict:
+def _db_tag(db) -> str:
+    """Stable per-database identity for side files (empty = unknown)."""
+    if db is None:
+        return ""
+    tag = _SIDE_TAG_OK.get(id(db))
+    if tag is not None:
+        return tag
+    raw = ""
+    for attr in ("db_path", "db_name", "name"):
+        raw = str(getattr(db, attr, "") or "")
+        if raw:
+            break
+    if not raw:
+        host = str(getattr(db, "host", "") or "")
+        port = str(getattr(db, "port", "") or "")
+        d = str(getattr(db, "db", "") or getattr(db, "database", "") or "")
+        if d:
+            raw = f"{host}:{port}:{d}"
+    if raw:
+        base = os.path.basename(raw.replace("\\", "/").rstrip("/")) or raw
+        tag = re.sub(r"[^A-Za-z0-9._-]+", "_", base)[:40]
+        digest = hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
+        tag = f"{tag}.{digest}"
+    else:
+        tag = ""
+    _SIDE_TAG_OK[id(db)] = tag
+    return tag
+
+
+def _side_file(db=None) -> str:
+    tag = _db_tag(db)
+    if not tag:
+        return _LEGACY_SIDE_FILE
+    return os.path.join(_SIDE_DIR, f"thai_memo_side.{tag}.json")
+
+
+def _side_load(db=None) -> dict:
     try:
-        with open(_SIDE_FILE, encoding="utf-8") as f:
+        with open(_side_file(db), encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def _side_save(data: dict) -> None:
+def _side_save(db, data: dict) -> None:
     try:
-        with open(_SIDE_FILE, "w", encoding="utf-8") as f:
+        with open(_side_file(db), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=0)
     except Exception:
         pass  # fallback mirror is best-effort
 
 
-def _side_set(key: str, text: str) -> None:
-    data = _side_load()
+def _side_set(db, key: str, text: str) -> None:
+    data = _side_load(db)
     if text:
         data[key] = text
     else:
         data.pop(key, None)
-    _side_save(data)
+    _side_save(db, data)
 
 
 def _ensure_table(db) -> bool:
@@ -82,7 +128,8 @@ def set_thai(db, table: str, rid, field: str, text: str) -> bool:
     written to the DB; False means only the JSON fallback holds it."""
     key = memo_key(table, rid, field)
     text = (text or "").strip()
-    _side_set(key, text)  # mirror always — DB failure never loses data
+    _side_set(db, key, text)  # per-DB mirror always — DB failure never
+    # loses data, and memos never leak into another switched database
     if not _ensure_table(db):
         return False
     try:
@@ -107,13 +154,15 @@ def get_thai(db, table: str, rid, field: str) -> str:
                 return str(rows[0].get("thai_text") or "")
         except Exception:
             pass
-    return _side_load().get(key, "")
+    return _side_load(db).get(key, "")
 
 
 def get_all(db) -> dict:
-    """All memos as {memo_key: thai_text}. DB first, JSON fallback merged
-    underneath (DB wins — it is the authoritative store)."""
-    merged = _side_load()
+    """All memos as {memo_key: thai_text} for THIS database only. DB first,
+    this DB's JSON mirror merged underneath (DB wins — it is the
+    authoritative store). The mirror is per-database, so memos never leak
+    across switched companies."""
+    merged = _side_load(db)
     if _ensure_table(db):
         try:
             for row in db.query("SELECT memo_key, thai_text FROM thai_memo"):

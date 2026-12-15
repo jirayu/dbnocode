@@ -33,6 +33,11 @@ _test_*.txt
 lab/
 
 # Local build/backup artefacts
+*.bak*
+*.log
+csv_backup/
+nittoseiko/
+thai_*_side*.json
 
 # Temp / cache dirs
 .pytest_cache/

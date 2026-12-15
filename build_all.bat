@@ -100,7 +100,7 @@ python -c "import fdb" >nul 2>&1 && set SRV_INCLUDES=%SRV_INCLUDES% --hidden-imp
 python -c "import psycopg2" >nul 2>&1 && set SRV_INCLUDES=%SRV_INCLUDES% --hidden-import=psycopg2 --hidden-import=psycopg2.extensions --hidden-import=psycopg2.extras --hidden-import=psycopg2.sql
 REM Bundle dsl_lib package (server.py imports dsl_lib.adapters lazily) and docstore module
 set SRV_DATA=--add-data "dsl_lib;dsl_lib" --add-data "docstore.py;."
-pyinstaller --onefile --clean --name dbnocode-server %UPX_ARG% %SRV_INCLUDES% %SRV_DATA% server.py
+pyinstaller --onefile --clean --name dbnocode-server %UPX_ARG% %EXCLUDES% %SRV_INCLUDES% %SRV_DATA% server.py
 if %errorlevel% neq 0 (
     echo Server build failed!
     pause
@@ -112,7 +112,7 @@ echo.
 echo ==================================================
 echo Step 7: Building Firebird-only server EXE...
 echo ==================================================
-pyinstaller --onefile --clean --name dbnocode-fbserver %UPX_ARG% %SRV_INCLUDES% %SRV_DATA% FBServer.py
+pyinstaller --onefile --clean --name dbnocode-fbserver %UPX_ARG% %EXCLUDES% %SRV_INCLUDES% %SRV_DATA% FBServer.py
 if %errorlevel% neq 0 (
     echo Firebird server build failed!
     pause

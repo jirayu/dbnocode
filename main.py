@@ -4,6 +4,14 @@ import re
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# Thai Tk input child mode — the PyInstaller EXE re-invokes itself with this
+# flag to show the Thai input dialog (see tui/thai_tk.py ask_text).
+if len(sys.argv) > 1 and sys.argv[1] == "--thai-tk-input":
+    from tui.thai_tk_child import run_child
+    run_child()
+    sys.exit(0)
+
 from dsl_lib import (DSLValidator, DSLParser, CompactDSLParser, ScriptRunner,
                      validate_app_definition)
 from dsl_lib._text import strip_comments
@@ -43,9 +51,27 @@ def _resolve_script_path(script_path: str) -> str:
     return script_path
 
 
+_VALUE_FLAGS = {"--db", "--backup-csv", "--restore-csv", "--import-excel",
+                "--output", "--database"}
+
+
 def _select_script_path(args) -> str:
-    """Return an explicit DSL argument or the standard application entry point."""
-    return next((arg for arg in args if not arg.startswith("--")), _DEFAULT_SCRIPT)
+    """Return an explicit DSL argument or the standard application entry point.
+
+    Values that belong to a flag (``--db PATH`` and friends) are skipped so
+    ``python main.py --backup-csv D:\\bk scripts/main.dsl`` resolves the DSL.
+    """
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg in _VALUE_FLAGS:
+            skip = True
+            continue
+        if not arg.startswith("--"):
+            return arg
+    return _DEFAULT_SCRIPT
 
 
 def _load_dsl_entries(script_path: str, stack=None):
@@ -235,6 +261,45 @@ def main():
         idx = args.index("--db")
         if idx + 1 < len(args):
             db_override = args[idx + 1]
+
+    # Headless CSV backup/restore — same engine the System menu uses, but
+    # without curses, so it works over SSH, in scripts, or when a TUI dialog
+    # cannot be driven.  Usage:
+    #   python main.py <script.dsl> --backup-csv  D:\backup\2026-11-29
+    #   python main.py <script.dsl> --restore-csv D:\backup\2026-11-29
+    csv_mode = None
+    csv_folder = None
+    for flag in ("--backup-csv", "--restore-csv"):
+        if flag in args:
+            idx = args.index(flag)
+            csv_mode = "export" if flag == "--backup-csv" else "import"
+            csv_folder = args[idx + 1] if idx + 1 < len(args) else None
+            break
+    if csv_mode:
+        if not csv_folder:
+            flag = "--backup-csv" if csv_mode == "export" else "--restore-csv"
+            print(f"{flag} requires a folder path")
+            sys.exit(2)
+        from dsl_lib.backup_transfer import export_tables, import_tables
+        runner = ScriptRunner(app_def, db_override=db_override)
+        if not runner.db:
+            print(f"No database connected: {runner.db_connect_error or 'unknown'}")
+            sys.exit(1)
+        try:
+            report = (export_tables if csv_mode == "export" else import_tables)(
+                runner.db, csv_folder)
+        except Exception as exc:
+            print(f"{csv_mode} failed: {exc}")
+            sys.exit(1)
+        verb = "Exported" if csv_mode == "export" else "Imported"
+        print(f"{verb} {report.summary()}")
+        print(f"Folder: {os.path.abspath(os.path.expanduser(csv_folder))}")
+        for name in report.files:
+            print(f"  {name}")
+        for kind in ("errors", "warnings"):
+            for msg in getattr(report, kind):
+                print(f"{kind[:-1].capitalize()}: {msg}")
+        sys.exit(0)
 
     runner = ScriptRunner(app_def, db_override=db_override)
     runner.run()

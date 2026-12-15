@@ -5,9 +5,11 @@ from datetime import date
 from .themes import CLR_FORM_INPUT
 
 try:
-    from .thai_util import has_thai, strip_thai
+    from .thai_util import (has_thai, strip_thai, disp_width, _trim_to_width,
+                            normalize_wch, is_unicode_char)
 except ImportError:  # direct-script execution
-    from thai_util import has_thai, strip_thai
+    from thai_util import (has_thai, strip_thai, disp_width, _trim_to_width,
+                           normalize_wch, is_unicode_char)
 
 
 def _screen_value(v) -> str:
@@ -126,6 +128,19 @@ class TextInput(BaseWidget):
                 self.set_value(self.buffer)
             return True
         return False
+
+    def insert_char(self, ch) -> bool:
+        """Insert a single character (ASCII or Thai) at the cursor. The
+        length cap uses disp_width so Thai combining marks (zero display
+        columns) don't consume field width."""
+        if self._readonly:
+            return False
+        if disp_width(self.buffer) < self.width:
+            self.buffer = (self.buffer[:self.cursor] + str(ch)
+                           + self.buffer[self.cursor:])
+            self.cursor += 1
+            self.set_value(self.buffer)
+        return True
 
     def load(self, val):
         self.buffer = str(val or "")
@@ -669,9 +684,9 @@ class OptionDropdown:
             except curses.error:
                 pass
 
-            # Title with search text
+            # Title with search text (Thai stripped — never drawn raw)
             if search:
-                title = f" {search}_ "
+                title = f" {strip_thai(search)}_ "
                 try:
                     popup.addstr(0, 2, title[:w - 4], curses.A_BOLD)
                 except curses.error:
@@ -691,6 +706,7 @@ class OptionDropdown:
                         attr = 0
                         marker = "  "
                     label = str(filtered[idx])[:w - 5]
+                    label = _screen_value(label)[:w - 5]
                     try:
                         popup.addstr(ry, 1, f"{marker}{label.ljust(w - 5)}", attr)
                     except curses.error:
@@ -705,7 +721,15 @@ class OptionDropdown:
                     pass
 
             popup.refresh()
-            key = popup.getch()
+            key = normalize_wch(popup.get_wch())
+
+            if is_unicode_char(key):
+                # Thai/Unicode keypress — ignored on screen (curses cannot
+                # display Thai, and the popup no longer auto-opens on
+                # typing). Thai is entered only via Alt-L from the form.
+                continue
+            if isinstance(key, str):
+                key = ord(key)  # ASCII printable — same codes getch() gave
 
             if key == 27:  # ESC
                 break
@@ -962,7 +986,10 @@ class SearchDialog:
                 popup.addstr(1, 2, "Search: ",
                              curses.color_pair(CLR_HEADER) | curses.A_BOLD)
                 search_w = w - 12
-                search_display = search[-search_w:] if len(search) > search_w else search
+                shown_search = strip_thai(search)
+                search_display = (shown_search[-search_w:]
+                                  if len(shown_search) > search_w
+                                  else shown_search)
                 popup.addstr(1, 10, search_display.ljust(search_w)[:search_w],
                              curses.color_pair(CLR_SEARCH))
             except curses.error:
@@ -1033,7 +1060,8 @@ class SearchDialog:
                             val_str = _fmt_num(raw)
                             val_str = val_str[:cw_draw].rjust(cw_draw)
                         else:
-                            val_str = str(raw)[:cw_draw].ljust(cw_draw)
+                            # Thai stripped — never drawn raw in a popup row
+                            val_str = _screen_value(str(raw))[:cw_draw].ljust(cw_draw)
                         try:
                             popup.addstr(ry, rx, val_str, attr)
                         except curses.error:
@@ -1041,12 +1069,12 @@ class SearchDialog:
                         rx += cw + 2
                 else:
                     # Legacy 2-column
-                    val_str = str(row.get(value_field, ""))[:col_val_w]
+                    val_str = _screen_value(str(row.get(value_field, "")))[:col_val_w]
                     try:
                         popup.addstr(ry, 2, val_str.ljust(col_val_w), attr)
                     except curses.error:
                         pass
-                    disp_str = str(row.get(display_field, ""))[:col_disp_w]
+                    disp_str = _screen_value(str(row.get(display_field, "")))[:col_disp_w]
                     try:
                         popup.addstr(ry, 2 + col_val_w + 1, disp_str.ljust(col_disp_w), attr)
                     except curses.error:
@@ -1074,16 +1102,25 @@ class SearchDialog:
             except curses.error:
                 pass
 
-            # Position cursor in search field
+            # Position cursor in search field (Thai stripped from display,
+            # so the caret math uses the stripped length too)
             try:
-                cursor_pos = min(len(search), w - 13)
+                cursor_pos = min(len(strip_thai(search)), w - 13)
                 popup.move(1, 10 + cursor_pos)
                 curses.curs_set(1)
             except curses.error:
                 pass
 
             popup.refresh()
-            key = popup.getch()
+            key = normalize_wch(popup.get_wch())
+
+            if is_unicode_char(key):
+                # Thai/Unicode keypress — ignored on screen (curses cannot
+                # display Thai, and the popup no longer auto-opens on
+                # typing). Thai is entered only via Alt-L from the form.
+                continue
+            if isinstance(key, str):
+                key = ord(key)  # ASCII printable — same codes getch() gave
 
             if key == 27:  # ESC
                 break

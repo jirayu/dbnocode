@@ -59,9 +59,13 @@ That is a complete, runnable app: a `customer` table, an entry form, and a
 browsable list. The parser auto-generates the screens/actions you need
 (see §9).
 
+For `pyrodb`, start `pyrodb-server.exe` and set `PYRODB_URL` (and optionally
+`PYRODB_DB`) before running; see README "Choose your database".
+
 ## 3. Anatomy
 
-- `APP` / `DATASOURCE` — metadata + database (`sqlite`, `postgres`, `firebird`).
+- `APP` / `DATASOURCE` — metadata + database (`sqlite`, `postgres`,
+  `firebird`, `pyrodb`).
 - `FORM name ... END` — a data entry screen + its table.
 - `FIELDSET name ... END` — reusable field group, inserted with `USE name`.
 - `MENU ... END` — navigation (top bar + center launcher).

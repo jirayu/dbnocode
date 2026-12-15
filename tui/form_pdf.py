@@ -414,7 +414,11 @@ def export_form_pdf(form_fields, record, detail_grids, settings, title,
             if len(s) >= 10:
                 return s[:10]
             return s
-        return str(val)
+        s = str(val)
+        if "\n" in s:
+            # Multiline value (address, comment) — one printable line
+            s = "  ".join(p.strip() for p in s.splitlines() if p.strip())
+        return s
 
     def _fmt_num(val):
         """Format a numeric value."""
@@ -483,16 +487,32 @@ def export_form_pdf(form_fields, record, detail_grids, settings, title,
             val_text = _fmt_value(val, f)
             c.drawString(x + label_w, y - value_size, val_text)
             thai = thai_header.get(fid, "")
-            if thai:
+            th_lines = ([t for t in thai.splitlines() if t.strip()]
+                        if thai else [])
+            if th_lines:
                 try:
-                    vx = (x + label_w
-                          + pdfmetrics.stringWidth(val_text, font_name,
-                                                   value_size) + 8)
-                    c.setFont(font_name, value_size - 1)
                     c.setFillColorRGB(0, 0, 0.55)
-                    c.drawString(vx, y - value_size,
-                                 _clip_thai(thai, font_name, value_size - 1,
-                                            margin + usable_w - vx))
+                    if len(th_lines) == 1:
+                        vx = (x + label_w
+                              + pdfmetrics.stringWidth(val_text, font_name,
+                                                       value_size) + 8)
+                        c.setFont(font_name, value_size - 1)
+                        c.drawString(vx, y - value_size,
+                                     _clip_thai(th_lines[0], font_name,
+                                                value_size - 1,
+                                                margin + usable_w - vx))
+                    else:
+                        # Multiline description — small Thai lines stacked
+                        # under the value, line by line (addresses, comments)
+                        c.setFont(font_name, value_size - 1)
+                        ty = y - value_size - 9
+                        for t in th_lines:
+                            c.drawString(x + label_w, ty,
+                                         _clip_thai(t, font_name,
+                                                    value_size - 1,
+                                                    usable_w - label_w))
+                            ty -= 11
+                        y -= 11 * (len(th_lines) - 1)
                     c.setFillColorRGB(0, 0, 0)
                 except Exception:
                     pass
@@ -512,16 +532,32 @@ def export_form_pdf(form_fields, record, detail_grids, settings, title,
             val_text = _fmt_value(val, f)
             c.drawString(x + label_w, y - value_size, val_text)
             thai = thai_header.get(fid, "")
-            if thai:
+            th_lines = ([t for t in thai.splitlines() if t.strip()]
+                        if thai else [])
+            if th_lines:
                 try:
-                    vx = (x + label_w
-                          + pdfmetrics.stringWidth(val_text, font_name,
-                                                   value_size) + 8)
-                    c.setFont(font_name, value_size - 1)
                     c.setFillColorRGB(0, 0, 0.55)
-                    c.drawString(vx, y - value_size,
-                                 _clip_thai(thai, font_name, value_size - 1,
-                                            x + col_w - vx))
+                    if len(th_lines) == 1:
+                        vx = (x + label_w
+                              + pdfmetrics.stringWidth(val_text, font_name,
+                                                       value_size) + 8)
+                        c.setFont(font_name, value_size - 1)
+                        c.drawString(vx, y - value_size,
+                                     _clip_thai(th_lines[0], font_name,
+                                                value_size - 1,
+                                                x + col_w - vx))
+                    else:
+                        # Multiline description — small Thai lines stacked
+                        # under the value, line by line
+                        c.setFont(font_name, value_size - 1)
+                        ty = y - value_size - 9
+                        for t in th_lines:
+                            c.drawString(x + label_w, ty,
+                                         _clip_thai(t, font_name,
+                                                    value_size - 1,
+                                                    col_w - label_w))
+                            ty -= 11
+                        y -= 11 * (len(th_lines) - 1)
                     c.setFillColorRGB(0, 0, 0)
                 except Exception:
                     pass

@@ -17,18 +17,19 @@ FORM wo TITLE "Web Order" ENTRY COLS 2
     part_no    | 12 | ro
     part_name  | 25 | ro
     category   | 14 | ro
-    uom        |  5 | ro
-    wh_balance |  8 | num ro
+    uom        |  6 | ro
+    wh_balance | 10 | num ro
+    avail_pack | 10 | num ro
     order_qty  | 10 | num
     unit_price | 10 | num ro
     amount     | 14 | num ro formula:order_qty*unit_price
     base_uom   |  6 | ro hidden
-    pack_uom   |  6 | ro hidden
-    pack_qty   |  8 | num ro hidden
+    pack_uom   |  6 | ro
+    pack_qty   |  8 | num ro
     issue_uom  |  6 | ro hidden
     base_unit_price | 10 | num ro hidden
     pack_price | 10 | num ro hidden
-    PREFILL item filter:on_hand>0
+    PREFILL item
     COEDIT order_qty
   END DETAIL
   COMPUTED
@@ -50,7 +51,7 @@ FORM wo TITLE "Web Order" ENTRY COLS 2
     IF ISBLANK(warehouse)
       FAIL "Select a warehouse before generating picking list."
     END
-    SET pick_lines = PICKING_ALLOCATE(warehouse, lines)
+    SET pick_lines = PICKING_ALLOCATE(warehouse, lines, cust_code)
     IF COUNT(pick_lines) = 0
       FAIL "No items with balance > 0 in warehouse storage."
     END

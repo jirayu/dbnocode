@@ -547,12 +547,17 @@ experience required -- just follow along step by step.
 
     RESET
       CLEAR po, po_line, grn, grn_line, issue, issue_line
+      KEEP item, customer, vendor, warehouse, business_settings, thai_name, b2b_inbox, b2b_outbox
       UPDATE item SET on_hand = 0, on_order = 0
     END RESET
 
   CLEAR deletes all rows from the listed tables.
   UPDATE modifies existing rows (e.g. reset counters to 0).
-  Tables not mentioned are preserved (masters stay intact).
+  KEEP lists master/config tables that must never be cleared.
+  Any other live table not in CLEAR/UPDATE/KEEP is cleared automatically,
+  so a newly added transaction table (e.g. pos_slip) is included without
+  editing the RESET block. Internal tables starting with "_", the thai_*
+  translation tables and the b2b_inbox/b2b_outbox queues are preserved.
 
   Place the RESET block after the MENU block, before the
   end of the file.

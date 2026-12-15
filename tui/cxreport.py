@@ -364,7 +364,7 @@ class ReportGrid:
         _safe_addstr(self.stdscr, y, 0, " " * self.max_x, attr)
         _safe_addstr(self.stdscr, y, 1, "  ", attr)  # indicator space
         for col, x in vis_cols:
-            label = col["label"][:col["width"]]
+            label = str(col["label"]).rstrip("*")[:col["width"]]
             if col.get("type") == "FLOAT":
                 label = label.rjust(col["width"])
             else:
@@ -600,7 +600,7 @@ class ReportGrid:
                 c.setFillColorRGB(1, 1, 1)
                 x = margin + 2
                 for i, col in enumerate(cols):
-                    text = str(col["label"])[:30]
+                    text = str(col["label"]).rstrip("*")[:30]
                     c.drawString(x, y - header_height + 3, text)
                     x += col_widths[i]
                 c.setFillColorRGB(0, 0, 0)
@@ -614,7 +614,19 @@ class ReportGrid:
                 c.setFont(fn, font_size)
                 x = margin + 2
                 for i, col in enumerate(cols):
-                    val = row_data.get(col["id"], '')
+                    cid = str(col["id"]).rstrip("*")
+                    thai_text = row_data.get(f"_thai_{cid}")
+                    if thai_text:
+                        # Thai resolved from the memo store (record key or
+                        # master/lookup key) — print it as text
+                        text = str(thai_text)
+                        max_chars = max(3, int(col_widths[i] / (font_size * 0.5)))
+                        if len(text) > max_chars:
+                            text = text[:max_chars - 1] + '\u2026'
+                        c.drawString(x, y - font_size, text)
+                        x += col_widths[i]
+                        continue
+                    val = row_data.get(cid, '')
                     if val is None:
                         val = ''
                     text = str(val)

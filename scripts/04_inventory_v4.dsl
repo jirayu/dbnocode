@@ -202,5 +202,6 @@ MENU "Inventory Management System"
 
 RESET
   CLEAR po, po_line, grn, grn_line, issue, issue_line, transfer, transfer_line, item_card
+  KEEP item, product, customer, vendor, warehouse, business_settings, thai_name, thai_memo, thai_phrase, b2b_inbox, b2b_outbox
   UPDATE item SET on_hand = 0, on_order = 0
 \

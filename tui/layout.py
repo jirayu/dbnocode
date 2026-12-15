@@ -30,9 +30,27 @@ except ImportError:
     HAS_TREEGRID = False
 
 try:
-    from .thai_util import has_thai as _has_thai
+    from .thai_util import (has_thai as _has_thai, normalize_wch,
+                            is_unicode_char)
 except ImportError:
-    from thai_util import has_thai as _has_thai
+    from thai_util import (has_thai as _has_thai, normalize_wch,
+                           is_unicode_char)
+
+try:
+    from . import thai_tk as _thai_tk
+except Exception:
+    try:
+        import thai_tk as _thai_tk
+    except Exception:
+        _thai_tk = None  # tkinter unavailable — Thai keys stay inert
+
+try:
+    from . import thai_name as _thai_name
+except Exception:
+    try:
+        import thai_name as _thai_name
+    except Exception:
+        _thai_name = None  # translation store unavailable — typing only
 
 
 def _safe_float(v):
@@ -194,7 +212,7 @@ class LayoutRenderer:
         # Thai memos typed via Alt-L this session (memo_key -> Thai text).
         # Printing merges these with the DB store; the visible field values
         # are never touched by Alt-L.
-        self._thai_memos: Dict[str, str] = {}
+        # (Thai text lives in the common thai_name table — no session cache)
         self.app_grids = app_grids or {}
         self._default_resolver = default_resolver
         self.user_context = dict(user_context or {})
@@ -231,28 +249,146 @@ class LayoutRenderer:
         if self.edit_context and self.edit_context.get("data"):
             self.load_values(self.edit_context["data"])
             self._recompute_header()
+        # Baseline for the unsaved-changes check (guards F3 / New)
+        self._initial_values = self._widget_values()
+
+    def _widget_values(self) -> Dict[str, Any]:
+        """Current value of every form widget, keyed by field id."""
+        values: Dict[str, Any] = {}
+        for widget in self.widgets:
+            field_id = getattr(widget, "_field_id", "")
+            if field_id:
+                values[field_id] = getattr(widget, "value", None)
+        return values
+
+    @staticmethod
+    def _values_equal(old: Any, new: Any) -> bool:
+        if old is None:
+            old = ""
+        if new is None:
+            new = ""
+        s_old, s_new = str(old).strip(), str(new).strip()
+        if s_old == s_new:
+            return True
+        try:
+            return abs(float(s_old) - float(s_new)) < 1e-9
+        except (TypeError, ValueError):
+            return False
+
+    def _has_unsaved_changes(self) -> bool:
+        """True when the form holds input that has not been saved yet."""
+        baseline = getattr(self, "_initial_values", None)
+        if not baseline:
+            return False
+        for field_id, value in self._widget_values().items():
+            if not self._values_equal(baseline.get(field_id), value):
+                return True
+        return False
+
+    def _prompt_search(self, initial: str = ""):
+        """Modal one-line search box for listing grids.
+
+        Returns the typed term ("" clears the search) or None when cancelled.
+        The filter itself is local — it never hits the database.
+        """
+        try:
+            max_y, max_x = self.stdscr.getmaxyx()
+        except curses.error:
+            return None
+        width = min(64, max(30, max_x - 4))
+        height = 4
+        y = max(1, (max_y - height) // 2)
+        x = max(1, (max_x - width) // 2)
+        try:
+            win = curses.newwin(height, width, y, x)
+            win.keypad(True)
+        except curses.error:
+            return None
+        buf = str(initial or "")
+        try:
+            curses.curs_set(1)
+            while True:
+                win.erase()
+                win.border()
+                try:
+                    win.addstr(0, 2, " Search ",
+                               curses.color_pair(CLR_FORM_BORDER) | curses.A_BOLD)
+                    visible = buf[-max(1, width - 6):]
+                    win.addstr(1, 2, visible.ljust(width - 4)[:width - 4],
+                               curses.A_REVERSE)
+                    win.addstr(2, 2,
+                               " any column | Enter=apply  empty=clear  ESC=cancel "
+                               [:width - 4], curses.A_DIM)
+                    win.move(1, 2 + min(len(visible), width - 5))
+                except curses.error:
+                    pass
+                win.refresh()
+                k = win.getch()
+                if k == 27:
+                    return None
+                if k in (curses.KEY_ENTER, 10, 13, curses.PADENTER):
+                    return buf.strip()
+                if k in (curses.KEY_BACKSPACE, 127, 8):
+                    buf = buf[:-1]
+                elif 32 <= k <= 126:
+                    buf += chr(k)
+        finally:
+            try:
+                curses.curs_set(0)
+                win.erase()
+                win.refresh()
+                self.stdscr.touchwin()
+                self.stdscr.refresh()
+            except curses.error:
+                pass
 
     def _confirm_action(self, message: str, title: str = "Confirm") -> bool:
         """Show a centered Y/N confirmation dialog.
 
         Returns True only for an explicit Y keypress. Any rendering problem or
         other key is treated as cancel to keep destructive actions safe.
+        Multi-line messages are laid out one line per row inside the box.
         """
+        lines = str(message).splitlines() or [""]
+        hint = " Y = Yes      N / ESC = No "
+        cwin = None
         try:
             my, mx = self.stdscr.getmaxyx()
-            bw = min(max(len(message) + 6, len(title) + 6), max(20, mx - 4))
-            bh = 5
+            inner = max([len(ln) for ln in lines] + [len(title), len(hint)])
+            bw = min(max(inner + 6, 26), max(20, mx - 4))
+            bh = min(len(lines) + 5, max(6, my - 2))
             py = max(0, (my - bh) // 2)
             px = max(0, (mx - bw) // 2)
             cwin = curses.newwin(bh, bw, py, px)
             cwin.keypad(True)
+            cwin.erase()
             cwin.border()
-            cwin.addstr(0, 2, f" {title} ", curses.A_BOLD)
-            cwin.addstr(2, 2, message[:bw - 4], curses.A_BOLD | curses.A_REVERSE)
+            cwin.addstr(0, 2, f" {title} "[:bw - 4], curses.A_BOLD)
+            width = bw - 4
+            for idx, line in enumerate(lines[:bh - 5]):
+                cwin.addstr(2 + idx, 2, str(line)[:width].ljust(width),
+                            curses.A_BOLD | curses.A_REVERSE)
+            cwin.addstr(bh - 2, max(2, (bw - len(hint)) // 2),
+                        hint[:width], curses.A_BOLD | curses.A_REVERSE)
             cwin.refresh()
-            return cwin.getch() in (ord('y'), ord('Y'))
+            while True:
+                key = cwin.getch()
+                if key in (ord('y'), ord('Y')):
+                    return True
+                if key in (27, ord('n'), ord('N'),
+                           curses.KEY_ENTER, 10, 13, curses.PADENTER):
+                    return False
         except curses.error:
             return False
+        finally:
+            if cwin is not None:
+                try:
+                    cwin.erase()
+                    cwin.refresh()
+                    self.stdscr.touchwin()
+                    self.stdscr.refresh()
+                except curses.error:
+                    pass
 
     def _init_menus(self):
         rect = self.layout_def["position"]
@@ -1057,16 +1193,31 @@ class LayoutRenderer:
             return list(self.lookup_data.get(lookup_name, []) or [])
         self._lookup_reload_at = now
         try:
-            fresh = self.lookup_loader()
+            try:
+                # Load only the table this picker needs: huge tables (item)
+                # are read on demand, not on every company switch.
+                fresh = self.lookup_loader(lookup_name)
+            except TypeError:
+                fresh = self.lookup_loader()
         except Exception:
+            self._lookup_reload_at = 0.0   # let the next F4 retry immediately
             return []
         if isinstance(fresh, dict) and fresh:
-            if isinstance(self.lookup_data, dict):
+            if fresh is self.lookup_data:
+                # The loader returned the very dict we cache into (the
+                # per-table path updates it in place); clearing it first
+                # would wipe the rows we just loaded.
+                pass
+            elif isinstance(self.lookup_data, dict):
                 self.lookup_data.clear()
                 self.lookup_data.update(fresh)
             else:
                 self.lookup_data = fresh
-        return list(self.lookup_data.get(lookup_name, []) or [])
+        rows = list(self.lookup_data.get(lookup_name, []) or [])
+        if not rows:
+            # Empty (or the table read failed): do not throttle the next try.
+            self._lookup_reload_at = 0.0
+        return rows
 
     def _refresh_lookup_widget(self, widget) -> bool:
         """Re-seed an empty LookupField from the DB, re-applying its filter."""
@@ -1075,6 +1226,8 @@ class LayoutRenderer:
             return False
         fresh = self._refresh_lookup_data(name)
         if not fresh:
+            self._flash(f"No '{name}' rows found in the database — add them, "
+                        "then press F4 again")
             return False
         field_def = None
         for fields in self.form_defs.values():
@@ -1170,16 +1323,45 @@ class LayoutRenderer:
         return handler
 
     def _detail_uom_profile(self, grid, row: dict):
+        """(mode, price_field, base_price_field, pack_price_field, pack_uom_field).
+
+        The transaction "pack" is the receiving UOM on purchase documents and
+        the issuing UOM on sales documents (pystock's ``_item_po_lookup`` /
+        ``_item_so_lookup``) — not necessarily the item's ``pack_uom``.
+        """
         grid_id = str(getattr(grid, '_grid_id', '') or '').lower()
         if any(name in grid_id for name in ('po_line', 'grn_line')):
-            return ('recv', 'unit_cost', 'base_unit_cost', 'pack_cost')
+            return ('recv', 'unit_cost', 'base_unit_cost', 'pack_cost',
+                    'recv_uom')
         if any(name in grid_id for name in ('issue_line', 'qi_line', 'transfer_line')):
-            return ('issue', 'unit_cost', 'base_unit_cost', 'pack_cost')
+            return ('issue', 'unit_cost', 'base_unit_cost', 'pack_cost',
+                    'issue_uom')
         if any(name in grid_id for name in ('so_line', 'do_line', 'pos_slip_line', 'wo_line')):
-            return ('issue', 'unit_price', 'base_unit_price', 'pack_price')
+            return ('issue', 'unit_price', 'base_unit_price', 'pack_price',
+                    'issue_uom')
         if 'pick_line' in grid_id:
-            return ('issue', None, None, None)
+            return ('issue', None, None, None, 'issue_uom')
         return None
+
+    @staticmethod
+    def _line_pack_uom(row: dict, profile) -> str:
+        """The UOM that ``pack_qty`` refers to for this document line.
+
+        Prefer the transaction UOM (recv/issue) when it really is a pack — i.e.
+        it differs from the base UOM. A receiving UOM equal to the base UOM
+        means "receive in base units", so the item's own pack UOM governs the
+        quantity toggle instead (and pricing stays on the base cost).
+        """
+        base = str(row.get('base_uom') or row.get('uom') or '').strip().upper()
+        field = profile[4] if profile and len(profile) > 4 else None
+        if field:
+            doc_uom = str(row.get(field) or '').strip().upper()
+            if doc_uom and doc_uom != base:
+                return doc_uom
+        pack = str(row.get('pack_uom') or '').strip().upper()
+        if pack and base and pack == base:
+            return ""
+        return pack
 
     @staticmethod
     def _row_qty_fields(row: dict) -> list:
@@ -1194,15 +1376,18 @@ class LayoutRenderer:
         profile = self._detail_uom_profile(grid, row)
         if not profile:
             return False
-        _, price_field, base_price_field, pack_price_field = profile
+        _, price_field, base_price_field, pack_price_field = profile[:4]
         if not price_field:
             grid.compute_row(row)
             return True
         active_uom = str(target_uom or row.get('uom') or '').strip().upper()
-        pack_uom = str(row.get('pack_uom') or '').strip().upper()
+        pack_uom = self._line_pack_uom(row, profile)
         pack_qty = _safe_float(row.get('pack_qty') or 0)
-        use_pack = active_uom == pack_uom and pack_qty > 1
-        base_price = _safe_float(row.get(base_price_field, row.get(price_field, 0)))
+        use_pack = bool(active_uom and pack_uom and active_uom == pack_uom
+                        and pack_qty > 1)
+        base_price = _safe_float(row.get(base_price_field, 0))
+        if base_price <= 0:
+            base_price = _safe_float(row.get(price_field, 0))
         pack_price = _safe_float(row.get(pack_price_field, 0))
         if use_pack:
             row[price_field] = round(pack_price if pack_price > 0 else base_price * pack_qty, 4)
@@ -1217,9 +1402,9 @@ class LayoutRenderer:
         profile = self._detail_uom_profile(grid, row)
         if not profile:
             return False
-        mode, price_field, base_price_field, pack_price_field = profile
+        mode, price_field, base_price_field, pack_price_field = profile[:4]
         base_uom = str(row.get('base_uom') or row.get('uom') or '').strip().upper()
-        pack_uom = str(row.get('pack_uom') or '').strip().upper()
+        pack_uom = self._line_pack_uom(row, profile)
         pack_qty = _safe_float(row.get('pack_qty') or 0)
         if not base_uom:
             return False
@@ -1240,11 +1425,11 @@ class LayoutRenderer:
         profile = self._detail_uom_profile(grid, row)
         if not profile:
             return False
-        _, price_field, base_price_field, pack_price_field = profile
+        _, price_field, base_price_field, pack_price_field = profile[:4]
         if not price_field or not base_price_field or not pack_price_field:
             return False
         active_uom = str(current_uom or row.get('uom') or '').strip().upper()
-        pack_uom = str(row.get('pack_uom') or '').strip().upper()
+        pack_uom = self._line_pack_uom(row, profile)
         pack_qty = _safe_float(row.get('pack_qty') or 0)
         visible_price = _safe_float(row.get(price_field, 0))
         if active_uom and pack_uom and active_uom == pack_uom and pack_qty > 1:
@@ -1258,8 +1443,9 @@ class LayoutRenderer:
     def _convert_grid_row_uom(self, grid, row: dict, from_uom, to_uom) -> bool:
         if not isinstance(row, dict):
             return False
+        profile = self._detail_uom_profile(grid, row)
         base_uom = str(row.get('base_uom') or row.get('uom') or '').strip().upper()
-        pack_uom = str(row.get('pack_uom') or '').strip().upper()
+        pack_uom = self._line_pack_uom(row, profile)
         pack_qty = _safe_float(row.get('pack_qty') or 0)
         source_uom = str(from_uom or '').strip().upper()
         target_uom = str(to_uom or '').strip().upper()
@@ -1287,8 +1473,9 @@ class LayoutRenderer:
         row = grid.get_current_row() if hasattr(grid, 'get_current_row') else None
         if not isinstance(row, dict):
             return False
+        profile = self._detail_uom_profile(grid, row)
         base_uom = str(row.get('base_uom') or row.get('uom') or '').strip().upper()
-        pack_uom = str(row.get('pack_uom') or '').strip().upper()
+        pack_uom = self._line_pack_uom(row, profile)
         pack_qty = _safe_float(row.get('pack_qty') or 0)
         if not base_uom or not pack_uom or pack_qty <= 1:
             return False
@@ -1371,7 +1558,7 @@ class LayoutRenderer:
                         break
                     break
             if profile:
-                _, price_field, base_price_field, pack_price_field = profile
+                _, price_field, base_price_field, pack_price_field = profile[:4]
                 if field_name == 'uom':
                     self._convert_grid_row_uom(grid, row, old_value, new_value)
                 elif price_field and field_name == price_field:
@@ -2168,7 +2355,7 @@ class LayoutRenderer:
             except curses.error:
                 pass
 
-    def _draw_hotkey_bar(self, context: str = "form"):
+    def _draw_hotkey_bar(self, context: str = "form", grid_views: bool = False):
         """Draw F-key status bar at bottom of screen using StatusLine."""
         has_workflow = bool(self.layout_def.get("workflow"))
         wf = self.layout_def.get("workflow", {})
@@ -2201,6 +2388,10 @@ class LayoutRenderer:
                 "Actions" if wf.get("actions") else "Post")
         else:
             self.status_line.set_page(context)
+            if context == "grid":
+                # LISTVIEW cycling + local free-text search on listing grids
+                self.status_line.set_visible("F2", bool(grid_views))
+                self.status_line.set_visible("/", True)
 
         if context == "form_edit":
             rowid = ""
@@ -2260,38 +2451,84 @@ class LayoutRenderer:
         for i, w in enumerate(self.widgets):
             w.focused = (i == idx)
 
+    def _save_thai_name_pair(self, original, thai, label=""):
+        """Save (english description -> Thai description) into the print
+        description store (tui/thai_name.py) so the same text prints with
+        the same Thai everywhere — any document, report or master —
+        regardless of which table/lookup the field came from."""
+        try:
+            if (_thai_name is not None and original and thai
+                    and str(original).strip() and
+                    str(original).strip() != str(thai).strip()):
+                _thai_name.put_name(self.db, original, thai, label or "")
+        except Exception:
+            pass
+
+    def _thai_pairs(self, cap=600):
+        """Print descriptions (thai_name.py) as [(english, thai)] for the
+        Tk Thai dialog — defined once, keyed by the English text."""
+        if _thai_name is None:
+            return None
+        try:
+            all_names = _thai_name.get_all(self.db)
+        except Exception:
+            return None
+        pairs = [(str(k), str(v)) for k, v in (all_names or {}).items()
+                 if k and v and str(k) != str(v)]
+        return pairs[:cap]
+
+    def _save_thai_description_lines(self, orig_block, thai_block, label=""):
+        """Multiline fields (addresses, comments, remarks): store the Thai
+        description LINE BY LINE in the print description table — each
+        English line gets its own (english -> thai) pair. The same address
+        line then prints the same Thai everywhere, and editing one line of
+        the English block does not break the other lines."""
+        if _thai_name is None:
+            return
+        en_lines = [s.strip() for s in str(orig_block).splitlines()]
+        th_lines = [s.strip() for s in str(thai_block).splitlines()]
+        try:
+            for i, en in enumerate(en_lines):
+                th = th_lines[i] if i < len(th_lines) else ""
+                if en and th and th != en:
+                    _thai_name.put_name(self.db, en, th, label)
+        except Exception:
+            pass
+
+    def _resolve_thai_block(self, orig_block):
+        """Per-line Thai description for a multiline English block: each
+        line resolves independently from the print description table
+        (lines that already contain Thai print as-is)."""
+        if _thai_name is None:
+            return ""
+        try:
+            name_map = _thai_name.get_all(self.db)
+            out = []
+            for line in str(orig_block).splitlines():
+                s = line.strip()
+                if not s:
+                    out.append("")
+                elif _has_thai(s):
+                    out.append(s)
+                else:
+                    out.append(_thai_name.match(name_map, s))
+            return "\n".join(out)
+        except Exception:
+            return ""
+
     def _thai_popup_edit(self, focus_idx, on_tabs):
-        """Alt-L — type Thai for the focused field or grid cell into a
-        Thai-capable overlay window, stored as a SIDE MEMO linked to the DB
-        record (thai_memo table keyed table:rowid:field). The visible field
-        value is never touched: screens show the English part as-is and the
-        memo is used only when printing (form_pdf draws it under/next to the
-        English value).
-
-        Memo identity:
-        - header field: table:header_rowid:field_id
-        - grid cell:    detail_table:line_rowid:column  (line rowid from the
-          row data; falls back to the line index for unsaved lines)
-
-        For a brand-new record (no rowid yet) the memo is held in memory for
-        this screen session (printing works immediately) and mirrored to the
-        JSON side file; re-Alt-L after the record is saved to persist it.
-        """
+        """Alt-L — type Thai for the focused field or grid cell. The Thai is
+        stored ONCE in the print description table (tui/thai_name.py),
+        keyed by the ENGLISH DESCRIPTION (english -> thai, field recorded).
+        There are no per-record memos: the same English description prints
+        with the same Thai everywhere — PO, GRN, report, PDF print — no
+        matter which table or lookup filled the field, and no rowid-keyed
+        data that could leak across switched databases."""
         value = None
         label = ""
         grid = None
         col = None
         row_data = None
-        table = str(self.layout_def.get("table", "")
-                    or self.layout_def.get("id", "")
-                    or self.layout_def.get("title", "") or "form")
-        if table.endswith("_form"):
-            table = table[:-5]
-
-        header_rid = None
-        if self.edit_context:
-            header_rid = self.edit_context.get("rowid")
-
         if on_tabs and 0 <= self.active_tab < len(self.tab_grids):
             grid = self.tab_grids[self.active_tab]
             if grid and HAS_CXGRID and isinstance(grid, CxGrid):
@@ -2302,72 +2539,102 @@ class LayoutRenderer:
                     if self.status_line:
                         self.status_line.set_info("Alt-L: no cell selected")
                     return
-                gid = str(getattr(grid, "_grid_id", "") or "")
-                if gid.endswith("_grid"):
-                    gid = gid[:-5]
-                table = gid or table
-                rid = row_data.get("rowid") or row_data.get("_rowid")
-                if rid is None:
-                    try:
-                        rid = f"line{grid._data_index(grid.row)}"
-                    except Exception:
-                        rid = "new"
-                field = col.store_field if col.lookup else col.name
                 label = col.label or col.name
+                try:
+                    orig_value = str(grid._field_value(col, row_data) or "")
+                except Exception:
+                    orig_value = str(row_data.get(col.name, "") or "")
             else:
                 if self.status_line:
                     self.status_line.set_info("Alt-L: no editable grid here")
                 return
         elif focus_idx < len(self.widgets):
             w = self.widgets[focus_idx]
-            rid = header_rid if header_rid is not None else "new"
             field = (getattr(w, "field_id", "")
                      or getattr(w, "_field_id", "")
                      or f"idx{focus_idx}")
             label = getattr(w, "_label", "") or getattr(w, "label", "") or field
+            # Multi-line inputs (addresses, comments): Alt-L edits the Thai
+            # of the line the CURSOR is on — not the whole block. Each line
+            # keeps its own (english -> thai) description pair, so a line
+            # with no Thai yet opens the editor empty.
+            if isinstance(w, MultiLineInput):
+                orig_value = str(w._lines[w._line_idx] or "")
+            else:
+                orig_value = str(getattr(w, "value", "") or "")
         else:
             if self.status_line:
                 self.status_line.set_info("Alt-L: cursor is not on a field")
             return
 
-        from . import thai_memo as _tm
-        key = _tm.memo_key(table, rid, field)
+        # Preload: Thai already inside the value wins (it was typed into
+        # the field), else the stored Thai description for this English
+        # text. Multi-line fields were narrowed above to the CURSOR LINE,
+        # so each line resolves as its own single-line description.
+        orig_value = str(orig_value or "")
+        value = ""
+        if orig_value.strip() and _thai_name is not None:
+            try:
+                if "\n" in orig_value:
+                    value = self._resolve_thai_block(orig_value)
+                else:
+                    value = _thai_name.get_name(self.db, orig_value)
+            except Exception:
+                value = ""
+        if not value and _has_thai(orig_value):
+            value = orig_value
 
-        # Preload: existing memo; else any Thai already inside the field
-        # value (legacy values typed before the memo store existed)
-        value = _tm.get_thai(self.db, table, rid, field)
-        if not value:
-            if grid is not None and col is not None and row_data is not None:
-                current = str(grid._field_value(col, row_data) or "")
-            elif focus_idx < len(self.widgets):
-                current = str(self.widgets[focus_idx].value or "")
-            else:
-                current = ""
-            if _has_thai(current):
-                value = current
         multiline = len(value) > 40
         form_name = str(self.layout_def.get("form", "")
                         or self.layout_def.get("id", "")
                         or self.layout_def.get("title", "") or "")
 
-        from .thai_popup import popup_edit
-        try:
-            new_value = popup_edit(self.stdscr, label, value,
-                                   multiline=multiline, form_name=form_name)
-        except Exception as e:
+        # The native Tk editor (thai_tk) is the ONLY Thai-visible UI now —
+        # the curses overlay rendered combining marks as separate cells
+        # (crooked text, stray glyphs). Falls back to the curses overlay
+        # only when tkinter is unavailable.
+        if _thai_tk is not None:
+            new_value = _thai_tk.edit_via_key(self.stdscr, label=label,
+                                              current=value,
+                                              multiline=multiline,
+                                              pairs=self._thai_pairs())
+        else:
+            from .thai_popup import popup_edit
+            try:
+                new_value = popup_edit(self.stdscr, label, value,
+                                       multiline=multiline,
+                                       form_name=form_name)
+            except Exception as e:
+                if self.status_line:
+                    self.status_line.set_info(f"Alt-L error: {e}")
+                return
+
+        if new_value is None:
+            return  # cancelled
+
+        new_value = str(new_value).strip()
+        if not orig_value.strip():
             if self.status_line:
-                self.status_line.set_info(f"Alt-L error: {e}")
+                self.status_line.set_info(
+                    f"Alt-L: '{label}' is empty — type the English "
+                    "description first, then Alt-L adds its Thai")
             return
+        if not new_value or new_value == orig_value:
+            return  # unchanged
 
-        if new_value is None or new_value == value:
-            return  # cancelled or unchanged
-
-        stored_db = _tm.set_thai(self.db, table, rid, field, new_value)
-        self._thai_memos[key] = new_value  # in-session print cache
-        where = "DB" if stored_db else "session (save record to persist)"
+        # Store ONCE in the print description table. Multiline fields go
+        # in line by line; single-line values as one pair.
+        if "\n" in orig_value:
+            self._save_thai_description_lines(orig_value, new_value, label)
+        elif _thai_name is not None:
+            try:
+                _thai_name.put_name(self.db, orig_value, new_value, label)
+            except Exception:
+                pass
         if self.status_line:
             self.status_line.set_info(
-                f"Alt-L: Thai memo saved for '{label}' — print only ({where})")
+                f"Alt-L: Thai description for '{orig_value[:30]}' saved — "
+                "it prints everywhere this description appears")
 
     def _export_form_pdf(self):
         """Export current form to PDF via Ctrl+P."""
@@ -2432,44 +2699,9 @@ class LayoutRenderer:
 
         computed_defs = self.layout_def.get("computed")
 
-        # ── Thai memos for this record (print-only side data) ──
-        thai_header = {}
-        thai_lines = {}
-        try:
-            from . import thai_memo as _tm
-            ptable = str(self.layout_def.get("table", "")
-                         or self.layout_def.get("id", "") or "")
-            if ptable.endswith("_form"):
-                ptable = ptable[:-5]
-            rid = self.edit_context.get("rowid") if self.edit_context else None
-            rid_str = str(rid) if rid is not None else "new"
-
-            all_memos = dict(self._thai_memos)
-            all_memos.update(_tm.get_all(self.db))  # DB is authoritative
-
-            # Detail-line rowids in this print batch
-            line_rowids = set()
-            for dg in detail_grids:
-                for row in dg.get("data", []):
-                    rv = row.get("rowid") or row.get("_rowid")
-                    if rv is not None:
-                        line_rowids.add(str(rv))
-
-            for k, text in all_memos.items():
-                if not text:
-                    continue
-                parts = k.split(":", 2)
-                if len(parts) != 3:
-                    continue
-                t, r, f = parts
-                if t == ptable and r == rid_str:
-                    thai_header[f] = text          # header field memo
-                elif str(r) in line_rowids:
-                    thai_lines[f"{r}:{f}"] = text  # detail cell memo
-        except Exception:
-            thai_header, thai_lines = {}, {}
-
-        # Find form fields from form_defs
+        # ── Thai from the PRINT DESCRIPTION table (thai_name.py): every
+        # value prints with its Thai equivalent by ENGLISH TEXT — defined
+        # once, prints everywhere. No per-record memos, no rowid-keyed data.
         form_fields = []
         header_form = self.layout_def.get("header_form", "")
         if header_form and header_form in self.form_defs:
@@ -2479,6 +2711,43 @@ class LayoutRenderer:
                 if ref_id in self.form_defs:
                     form_fields = self.form_defs[ref_id]
                     break
+
+        thai_header = {}
+        thai_lines = {}
+        try:
+            if _thai_name is not None:
+                name_map = _thai_name.get_all(self.db)
+                for fdef in form_fields:
+                    if not isinstance(fdef, dict):
+                        continue
+                    fid = fdef.get("id")
+                    if not fid:
+                        continue
+                    val = record.get(fid)
+                    if val is not None and "\n" in str(val):
+                        # Multiline field (address, comment): resolve and
+                        # print the Thai description LINE BY LINE
+                        text = self._resolve_thai_block(str(val))
+                    else:
+                        text = _thai_name.match(name_map, val)
+                    if text:
+                        thai_header[fid] = text
+                for dg in detail_grids:
+                    for row in dg.get("data", []):
+                        line_rid = row.get("rowid") or row.get("_rowid")
+                        if line_rid is None:
+                            continue  # unsaved line — nothing to key on
+                        for col in dg.get("columns", []):
+                            if not isinstance(col, dict):
+                                continue
+                            cid = col.get("id")
+                            if not cid:
+                                continue
+                            text = _thai_name.match(name_map, row.get(cid))
+                            if text:
+                                thai_lines[f"{line_rid}:{cid}"] = text
+        except Exception:
+            thai_header, thai_lines = {}, {}
 
         result = export_form_pdf(
             form_fields, record, detail_grids, settings, title,
@@ -2655,6 +2924,11 @@ class LayoutRenderer:
                         elif exit_key == 9:
                             focus_idx = (focus_idx + 1) % total_items
                         elif exit_key == curses.KEY_F3:
+                            if self._has_unsaved_changes():
+                                self._flash("F3 New is disabled while editing — "
+                                            "F10 saves, ESC cancels")
+                                prev_focus_idx = focus_idx
+                                continue
                             self._hide_cursor()
                             return "__new__"
                         elif exit_key == curses.KEY_F5:
@@ -2725,7 +2999,23 @@ class LayoutRenderer:
                 if ag and HAS_CXGRID and isinstance(ag, CxGrid):
                     ag.coedit_tick()
 
-            key = self.stdscr.getch()
+            key = normalize_wch(self.stdscr.get_wch())
+
+            if is_unicode_char(key):
+                # Thai/Unicode keypress — IGNORED on the curses screen. The
+                # popup no longer auto-opens on typing (it kept interfering
+                # with plain English entry, e.g. when the Windows keyboard
+                # layout was left on Thai). Alt-L is the only way to open
+                # the Thai editor for the focused field or grid cell.
+                if self.status_line:
+                    try:
+                        self.status_line.set_info(
+                            "Thai key ignored — press Alt-L for Thai text")
+                    except Exception:
+                        pass
+                continue
+            if isinstance(key, str):
+                key = ord(key)  # ASCII printable — same codes getch() gave
 
             if key == curses.KEY_MOUSE:
                 try:
@@ -2768,6 +3058,10 @@ class LayoutRenderer:
                 self.stdscr.nodelay(False)
                 if next_key == -1:
                     # Real ESC press (no follow-up byte)
+                    if self._has_unsaved_changes() and not self._confirm_action(
+                            "Discard unsaved changes?\nF10 saves, Y discards, N/ESC stays.",
+                            title="Confirm Cancel"):
+                        continue
                     self._hide_cursor()
                     return ""
                 elif next_key in (ord('c'), ord('C')) and on_tabs:
@@ -2821,6 +3115,12 @@ class LayoutRenderer:
                 self._hide_cursor()
                 return "__save__"
             elif key == curses.KEY_F3:  # F3 New
+                # F3 sits right next to F4 (lookup): while a form holds
+                # unsaved input an accidental F3 must not discard it.
+                if self._has_unsaved_changes():
+                    self._flash("F3 New is disabled while editing — "
+                                "F10 saves, ESC cancels")
+                    continue
                 self._hide_cursor()
                 return "__new__"
             elif key == curses.KEY_F5:  # F5 Post/Workflow
@@ -3004,27 +3304,48 @@ class LayoutRenderer:
                 self._draw_buttons()
 
                 # Row count + view label + hotkey bar
+                views = []
                 try:
                     max_y, max_x = self.stdscr.getmaxyx()
                     row_count = len(grid.data)
-                    info = f"Rows: {row_count}"
-                    if self.layout_def.get("crud_tabs"):
-                        info += "  [Tab: Form and Edit]  [PgUp/PgDn: Page]"
-                    # Show current LISTVIEW label if defined
+                    shown = len(grid._view_indices)
                     grid_id = getattr(grid, '_grid_id', '')
                     gdef = self.grid_defs.get(grid_id, {})
                     views = gdef.get("list_views", [])
                     if views:
+                        # Show every view on screen; the active one is bracketed
                         vi = getattr(grid, '_view_idx', 0)
-                        vlabel = views[vi]["label"] if vi < len(views) else ""
-                        info += f"  [F2: {vlabel}]"
+                        labels = []
+                        for idx, view in enumerate(views):
+                            lbl = view.get("label") or f"View {idx + 1}"
+                            labels.append(f"[{lbl}]" if idx == vi else lbl)
+                        info = (f"Views: {'  '.join(labels)}   Rows: {shown}")
+                        info += "   (F2: switch view   /: search)"
+                    else:
+                        info = (f"Rows: {shown}/{row_count}"
+                                if shown != row_count else f"Rows: {row_count}")
+                    if getattr(grid, "search_text", ""):
+                        info += f"   search: {grid.search_text}"
+                    total_rows = len(grid._view_indices)
+                    vrows = max(1, getattr(grid, "visible_rows", 1) or 1)
+                    paged = total_rows > vrows
+                    if paged:
+                        page = grid.scroll_offset // vrows + 1
+                        pages = (total_rows + vrows - 1) // vrows
+                        info += f"   Page {page}/{pages}"
+                    if self.layout_def.get("crud_tabs"):
+                        info += "  [Tab: Form and Edit]  [PgUp/PgDn: Page]"
+                    elif paged:
+                        info += "  [PgUp/PgDn: Page  Home/End: First/Last]"
                     self.stdscr.addstr(max_y - 2, 1, info, curses.A_DIM)
                 except curses.error:
                     pass
-                self._draw_hotkey_bar("grid")
+                self._draw_hotkey_bar("grid", grid_views=bool(views))
 
                 self.stdscr.refresh()
-                key = self.stdscr.getch()
+                key = normalize_wch(self.stdscr.get_wch())
+                if isinstance(key, str):
+                    key = ord(key)  # ASCII printable; Thai stays inert here
 
                 if key == 27:
                     # Check if cxgrid wants to handle ESC (e.g., coedit/filter mode)
@@ -3044,6 +3365,10 @@ class LayoutRenderer:
                             grid.scroll_left()
                         elif next_key == curses.KEY_RIGHT:
                             grid.scroll_right()
+                elif key in (ord('/'), 6):  # '/' or Ctrl+F — local free-text search
+                    term = self._prompt_search(getattr(grid, "search_text", ""))
+                    if term is not None:
+                        grid.set_search(term)
                 elif key in (curses.KEY_ENTER, 10, 13, curses.PADENTER):
                     # Edit selected row
                     if grid.data:

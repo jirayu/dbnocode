@@ -57,5 +57,6 @@ END
 
 RESET
   CLEAR po, po_line, grn, grn_line, issue, issue_line, transfer, transfer_line, so, so_line, delivery, do_line, qi, qi_line, item_lot, item_card, bom, bom_line, bom_explosion, explosion_line, wo, wo_line, warehouse_storage, wh_locations, put_away, pa_line, picking_list, pk_line
+  KEEP item, product, customer, vendor, warehouse, business_settings, thai_name, thai_memo, thai_phrase, b2b_inbox, b2b_outbox
   UPDATE item SET on_hand = 0, on_order = 0, allocated = 0, back_order = 0, available = 0
 END RESET

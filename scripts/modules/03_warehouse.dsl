@@ -20,8 +20,8 @@ FORM warehouse_storage TITLE "Warehouse Storage" COLS 2
   customer      | 16 | lookup:customer
   customer_name | 36 | span:2
   LISTVIEW
-    "View All"          | *
-    "View with Balance" | balance > 0
+    "View All"            | *
+    "View pending Balance" | balance > 0
   END LISTVIEW
   LIST part_no:14 part_name:28 warehouse:10 location:10 on_hand:8 picked:8 balance:8 lot_no:14 customer:12
 END

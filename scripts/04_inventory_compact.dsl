@@ -195,8 +195,8 @@ FORM warehouse_storage TITLE "Warehouse Storage" COLS 2
   customer      | 16 | lookup:customer
   customer_name | 36 | span:2
   LISTVIEW
-    "View All"          | *
-    "View with Balance" | balance > 0
+    "View All"            | *
+    "View pending Balance" | balance > 0
   END LISTVIEW
   LIST part_no:14 part_name:28 warehouse:10 location:10 on_hand:8 picked:8 balance:8 lot_no:14 customer:12
 END
@@ -288,18 +288,19 @@ FORM wo TITLE "Web Order" ENTRY COLS 2
     part_no    | 12 | ro
     part_name  | 25 | ro
     category   | 14 | ro
-    uom        |  5 | ro
-    wh_balance |  8 | num ro
+    uom        |  6 | ro
+    wh_balance | 10 | num ro
+    avail_pack | 10 | num ro
     unit_price | 10 | num ro
     order_qty  | 10 | num
     amount     | 14 | num ro formula:order_qty*unit_price
     base_uom   |  6 | ro hidden
-    pack_uom   |  6 | ro hidden
-    pack_qty   |  8 | num ro hidden
+    pack_uom   |  6 | ro
+    pack_qty   |  8 | num ro
     issue_uom  |  6 | ro hidden
     base_unit_price | 10 | num ro hidden
     pack_price | 10 | num ro hidden
-    PREFILL item filter:on_hand>0
+    PREFILL item
     COEDIT order_qty
   END DETAIL
   COMPUTED
@@ -321,7 +322,7 @@ FORM wo TITLE "Web Order" ENTRY COLS 2
     IF ISBLANK(warehouse)
       FAIL "Select a warehouse before generating picking list."
     END
-    SET pick_lines = PICKING_ALLOCATE(warehouse, lines)
+    SET pick_lines = PICKING_ALLOCATE(warehouse, lines, cust_code)
     IF COUNT(pick_lines) = 0
       FAIL "No items with balance > 0 in warehouse storage."
     END
@@ -447,6 +448,10 @@ FORM po TITLE "Purchase Order" COLS 2
   ENDSCRIPT
   SCRIPT void
     FOREACH line IN lines
+      FETCH po_ln FROM po_line WHERE part_no = line.part_no AND _parent_rowid = id
+      IF po_ln.received_qty > 0
+        FAIL "Cannot void PO: goods already received for " + line.part_no
+      END
       FETCH item FROM item WHERE part_no = line.part_no
       SET _po_qty = BASEQTY(line.order_qty, line.uom, line.pack_uom, line.pack_qty)
       UPDATE item SET on_order = item.on_order - _po_qty WHERE _rowid = item._rowid
@@ -512,9 +517,13 @@ FORM grn TITLE "Goods Receipt" COLS 2
         FETCH po_ln FROM po_line WHERE part_no = line.part_no AND unit_cost = line.unit_cost AND _parent_rowid = po_rec._rowid
         UPDATE po_line SET received_qty = po_ln.received_qty + line.received_qty WHERE _rowid = po_ln._rowid
       END
-      INSERT item_lot SET entry_date = grn_date, doc_no = grn_no, lot_no = line.lot_no, warehouse = warehouse, on_hand = _grn_qty, uom = item.uom, unit_cost = line.unit_cost, _parent_rowid = item._rowid
+      SET _cost = line.base_unit_cost
+      IF _cost <= 0
+        SET _cost = line.unit_cost
+      END
+      INSERT item_lot SET entry_date = grn_date, doc_no = grn_no, lot_no = line.lot_no, warehouse = warehouse, on_hand = _grn_qty, uom = item.uom, unit_cost = _cost, _parent_rowid = item._rowid
       FETCH item FROM item WHERE _rowid = item._rowid
-      INSERT item_card SET trans_date = grn_date, trans_type = "RECV", doc_no = grn_no, receive_qty = _grn_qty, issue_qty = 0, balance = item.on_hand, unit_cost = line.unit_cost, _parent_rowid = item._rowid
+      INSERT item_card SET trans_date = grn_date, trans_type = "RECV", doc_no = grn_no, receive_qty = _grn_qty, issue_qty = 0, balance = item.on_hand, unit_cost = _cost, _parent_rowid = item._rowid
     END
   ENDSCRIPT
   SCRIPT void
@@ -705,7 +714,7 @@ FORM qi TITLE "Quick Issue" ENTRY COLS 2
     issue_uom |  6 | ro hidden
     base_unit_cost | 10 | num ro hidden
     pack_cost | 10 | num ro hidden
-    PREFILL item filter:on_hand>0
+    PREFILL item
     COEDIT issue_qty
   END DETAIL
   COMPUTED
@@ -911,7 +920,7 @@ FORM delivery TITLE "Delivery Order" COLS 2
     IF _pk_count > 0
       FAIL "Picking List already generated for this DO."
     END
-    SET pick_lines = PICKING_ALLOCATE(warehouse, lines)
+    SET pick_lines = PICKING_ALLOCATE(warehouse, lines, cust_code)
     IF COUNT(pick_lines) = 0
       FAIL "No items with balance > 0 in warehouse storage."
     END
@@ -1195,5 +1204,6 @@ END
 
 RESET
   CLEAR po, po_line, grn, grn_line, issue, issue_line, transfer, transfer_line, so, so_line, delivery, do_line, qi, qi_line, item_lot, item_card, bom, bom_line, bom_explosion, explosion_line, wo, wo_line, warehouse_storage, wh_locations, put_away, pa_line, picking_list, pk_line
+  KEEP item, product, customer, vendor, warehouse, business_settings, thai_name, thai_memo, thai_phrase, b2b_inbox, b2b_outbox
   UPDATE item SET on_hand = 0, on_order = 0, allocated = 0, back_order = 0, available = 0
 END RESET

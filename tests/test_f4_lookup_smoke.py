@@ -72,6 +72,10 @@ class FakeWin:
     def getch(self):
         return FakeWin.keys.pop(0) if FakeWin.keys else 27
 
+    def get_wch(self):
+        # Modern input loops read get_wch(); ints pass straight through.
+        return FakeWin.keys.pop(0) if FakeWin.keys else 27
+
 
 def patch_curses():
     curses.newwin = lambda h, w, y, x: FakeWin(h, w)

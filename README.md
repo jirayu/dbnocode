@@ -34,7 +34,7 @@ That is a complete app: a customer table, an entry form, and a browsable list.
 - **Runs anywhere** — a fast, keyboard-driven terminal UI that runs on a stock
   terminal with no browser, no server, and no runtime install needed.
 - **Zero-config database** — SQLite by default; the database file is created
-  on first run. PostgreSQL, Firebird and libSQL/sqld are one-line changes.
+  on first run. PostgreSQL, Firebird, PyroDB-Go and libSQL/sqld are one-line changes.
 - **Ship as a single EXE** — one build script produces a distributable runtime
   and a project initializer your end users can run without Python.
 - **Built for real business workflows** — document headers with detail grids,
@@ -55,7 +55,24 @@ That is a complete app: a customer table, an entry form, and a browsable list.
 
 ## Writing your own application
 
-See `docs/dsl_script_guide.md` for syntax and field flags.
+Every screen is defined in plain text. The reference documents below describe
+the exact syntax, block terminators and field flags:
+
+1. **`docs/dsl_script_guide.md`** — concise syntax cheat sheet (**start here**)
+2. `docs/dsl_tutorial.md` — how to build forms, details, stock, reports, menus
+3. `docs/canonical_dsl.md` — the canonical DSL reference
+4. `docs/grammar.ebnf` — the formal grammar
+5. any sample script under `scripts/` as a style reference
+
+Write your script in `scripts/my_app.dsl`, then validate and run it:
+
+```bash
+python main.py --validate-only scripts/my_app.dsl   # check it first
+python main.py scripts/my_app.dsl                   # or just run it
+```
+
+A minimal sample app is included in `scripts/01_main_menu_compact.dsl` — the
+simplest starting point to copy and modify.
 
 ## Quick start
 
@@ -115,7 +132,26 @@ One line in your script switches backends:
 DATASOURCE "myapp_db" ADAPTER "sqlite"      # zero setup, local file
 DATASOURCE "myapp_db" ADAPTER "postgres"    # PostgreSQL
 DATASOURCE "myapp_db" ADAPTER "firebird"    # Firebird
+DATASOURCE "myapp_db" ADAPTER "pyrodb"      # PyroDB-Go HTTP JSON database
 ```
+
+`pyrodb` talks to a running PyroDB-Go server directly (no `server.py` hop):
+set `PYRODB_URL` (default `http://127.0.0.1:8080`) and optionally `PYRODB_DB`
+(default: the datasource name), or add a company profile:
+
+```json
+{"company": "Shop", "adapter": "pyrodb",
+ "db_url": "http://127.0.0.1:8080", "db_name": "shop", "active": true}
+```
+
+Transactions are supported: the adapter opens a PyroDB transaction session —
+one SQLite transaction spanning every table — so multi-table postings commit
+or roll back atomically. Switch Company has a PyroDB type: **P** adds one,
+**T** tests the selected connection, and **F9** inside the dialog creates the
+PyroDB database if needed before saving. `ws://` URLs are accepted as aliases
+for `http://` (PyroDB is HTTP REST on the same host/port). Backup restore of
+explicit rowids is still not supported (phase 3). Details and the remaining
+plan: [`docs/pyrodb_backend_assessment.md`](docs/pyrodb_backend_assessment.md).
 
 ## Distribute to end users
 
@@ -127,9 +163,8 @@ DATASOURCE "myapp_db" ADAPTER "firebird"    # Firebird
 
 ## Learning & reference
 
-- **[`docs/dsl_script_guide.md`](docs/dsl_script_guide.md)** — script authoring cheat sheet:
+- **[`docs/dsl_script_guide.md`](docs/dsl_script_guide.md)** — authoring cheat sheet:
   exact block terminators, complete flag list, common errors, working example.
-  **Read this before giving the DSL to any tools.**
 - **[`docs/dsl_tutorial.md`](docs/dsl_tutorial.md)** — step-by-step tutorial:
   forms, fields, details, scripts, stock, menus, reports, users.
 - **[`docs/canonical_dsl.md`](docs/canonical_dsl.md)** — the canonical DSL reference.
