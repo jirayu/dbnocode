@@ -1,6 +1,9 @@
 # DSL Script Authoring Guide — dbnocode
 
 This file is a concise authoring reference for `.dsl` scripts.
+Building a whole application with an AI assistant? Follow
+docs/ai_app_builder.md for the step-by-step process.
+
 Use it as a checklist. After writing a script, validate with:
 
     python main.py --validate-only your.dsl

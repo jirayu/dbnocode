@@ -64,6 +64,11 @@ the exact syntax, block terminators and field flags:
 4. `docs/grammar.ebnf` — the formal grammar
 5. any sample script under `scripts/` as a style reference
 
+Prefer to let an AI assistant write the script for you? Follow
+**[`docs/ai_app_builder.md`](docs/ai_app_builder.md)** — a step-by-step
+tutorial from an empty project folder to a tested application, with
+ready-made prompts, validation fixes and a test checklist.
+
 Write your script in `scripts/my_app.dsl`, then validate and run it:
 
 ```bash
@@ -165,6 +170,9 @@ plan: [`docs/pyrodb_backend_assessment.md`](docs/pyrodb_backend_assessment.md).
 
 - **[`docs/dsl_script_guide.md`](docs/dsl_script_guide.md)** — authoring cheat sheet:
   exact block terminators, complete flag list, common errors, working example.
+- **[`docs/ai_app_builder.md`](docs/ai_app_builder.md)** — build a new app
+  with an AI assistant: create the project, prepare the context,
+  step-by-step prompts, validation fixes and a test checklist.
 - **[`docs/dsl_tutorial.md`](docs/dsl_tutorial.md)** — step-by-step tutorial:
   forms, fields, details, scripts, stock, menus, reports, users.
 - **[`docs/canonical_dsl.md`](docs/canonical_dsl.md)** — the canonical DSL reference.

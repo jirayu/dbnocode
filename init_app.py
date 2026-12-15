@@ -34,6 +34,10 @@ COPY_ENGINE = [
     'dsl_lib/runner.py',
     'dsl_lib/script_engine.py',
     'dsl_lib/validator.py',
+    'dsl_lib/_text.py',
+    'dsl_lib/backup_transfer.py',
+    'dsl_lib/lookup_cache.py',
+    'dsl_lib/report_designer.py',
     # TUI components (complete — user never touches these)
     'tui/__init__.py',
     'tui/cxgrid.py',
@@ -48,7 +52,19 @@ COPY_ENGINE = [
     'tui/warehouse_grid.py',
     'tui/tree_grid.py',
     'tui/widgets.py',
+    'tui/bigtitle.py',
+    'tui/curved_box.py',
+    'tui/form_pdf.py',
+    'tui/thai_memo.py',
+    'tui/thai_name.py',
+    'tui/thai_phrase.py',
+    'tui/thai_popup.py',
+    'tui/thai_tk.py',
+    'tui/thai_tk_child.py',
+    'tui/thai_util.py',
     # DSL documentation
+    'docs/ai_app_builder.md',
+    'docs/dsl_script_guide.md',
     'docs/bnf_gramma.txt',
     'docs/canonical_dsl.md',
     'docs/dsl_tutorial.md',
@@ -157,9 +173,21 @@ This project uses the **dbNoCode DSL engine**. All screens are defined
 in a single `.dsl` text file — no Python coding required.
 
 ### Reference docs
-1. **`docs/bnf_gramma.txt`** — formal BNF grammar
-2. **`docs/tutorial.txt`** — step-by-step tutorial with examples
-3. An existing sample script from `scripts/` for reference
+1. **`docs/dsl_script_guide.md`** — syntax cheat sheet (start here)
+2. **`docs/ai_app_builder.md`** — build the app with an AI assistant,
+   step by step, with prompts and a test checklist
+3. **`docs/bnf_gramma.txt`** — formal BNF grammar
+4. **`docs/tutorial.txt`** — step-by-step tutorial with examples
+5. **`docs/dsl_tutorial.md`** / **`docs/canonical_dsl.md`** — reference
+6. An existing sample script from `scripts/` for reference
+
+### Building screens with an AI assistant
+Open **`docs/ai_app_builder.md`** and follow the steps: give the
+assistant `docs/dsl_script_guide.md`, the tutorial files and your brief,
+ask for one screen at a time, then validate:
+```bash
+python main.py --validate-only scripts/my_app.dsl
+```
 
 ### To add a screen
 1. Edit `scripts/my_app.dsl` — add forms, menus, and reports
