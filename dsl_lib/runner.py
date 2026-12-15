@@ -6064,6 +6064,47 @@ class ScriptRunner:
         except Exception:
             pass
 
+    @staticmethod
+    def _lookup_docs_from_cache(rows: list) -> list:
+        """Convert lookup-cache rows (doc + rowid) to report docs."""
+        docs = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            doc = dict(row)
+            rid = doc.pop("rowid", None)
+            doc["_rowid"] = rid
+            udf = doc.pop("udf", None)
+            if isinstance(udf, dict):
+                for uk, uv in udf.items():
+                    if uk not in doc:
+                        doc[uk] = uv
+            real_keys = [k for k in doc
+                         if k != "rowid" and not k.startswith("_")]
+            if real_keys:
+                docs.append(doc)
+        return docs
+
+    def _report_rows(self, source: str, dataset_mode: str) -> list:
+        """Report source rows, served from the validated row cache.
+
+        A report on a document table (e.g. Stock Value on ``item``) used to
+        read every row over the network on each open. With Firebird (one row
+        per round trip) 3,000 items took a minute, which looked like a hang.
+        The lookup row cache is validated by COUNT(*)/MAX(rowid); when a
+        cached copy exists the report is instant, and a miss repopulates it
+        once so the next open (and the listing screens) are fast too.
+        """
+        if dataset_mode == "docs":
+            try:
+                cached_rows = self._reload_one_lookup(source)
+                if cached_rows:
+                    return self._lookup_docs_from_cache(cached_rows)
+            except Exception:
+                pass
+        from dsl_lib.report_engine import load_report_data
+        return load_report_data(self.db, source, mode=dataset_mode)
+
     def _run_report(self, stdscr, report_name: str):
         """Execute a report: PARAMS → load → filter → view loop."""
         from dsl_lib.report_engine import (
@@ -6091,8 +6132,18 @@ class ScriptRunner:
 
             # 2. Load data (with optional limit and mode)
             dataset_mode = report_def.get("dataset_mode", "docs")
-            rows = load_report_data(
-                self.db, report_def["source"], mode=dataset_mode)
+            # Show that something is happening: a cold read of a big table on
+            # a remote Firebird takes a while (the row cache makes every later
+            # open instant).
+            try:
+                stdscr.erase()
+                stdscr.addstr(
+                    1, 2, f"Loading {report_def.get('title', 'report')} ...",
+                    curses.A_BOLD)
+                stdscr.refresh()
+            except curses.error:
+                pass
+            rows = self._report_rows(report_def["source"], dataset_mode)
             limit = report_def.get("limit")
             if limit and isinstance(limit, int) and limit > 0:
                 rows = rows[:limit]
