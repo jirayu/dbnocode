@@ -833,10 +833,12 @@ class Grid:
         #   header(1) + filter(0 or 1) + header separator(1) = 2 or 3
         above = 2 + (1 if self.show_filter_row else 0)
         # Lines consumed below data rows:
-        #   footer separator(1) + footer(1) + bottom border(1) + status bar(1)
-        #   OR just bottom border(1) + status bar(1) if no totals
-        #   Embedded grids (max_height>0) skip the status bar
-        below = 1 if self.max_height > 0 else 2
+        #   bottom border(1) + scroll/legend row(1) + status/hotkey row(1)
+        #   Embedded grids (max_height>0) skip both status lines.
+        # ``below`` used to be 2, so the grid bottom border landed on the
+        # legend/info row (max_y-2) and the last visible line looked cut by
+        # the status bar. Reserve all three rows.
+        below = 1 if self.max_height > 0 else 3
         if self.show_totals:
             below += 2  # footer separator + footer row
         self.visible_rows = max(1, self.max_y - self.start_y - above - below)

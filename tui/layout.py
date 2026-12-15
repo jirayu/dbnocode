@@ -910,11 +910,19 @@ class LayoutRenderer:
                 continue
 
             data = self.grid_data.get(ref_id, [])
-            grid_y = placement.get("y", 0) + self._banner_h
+            # The listing placement keeps a spacer row under the frame top
+            # border (y=3). With the big title banner above the frame the grid
+            # was pushed down by the whole banner height, leaving an empty row
+            # at the top of the list. Pull it up one row so the grid frame sits
+            # right under the outer border and one more line is usable.
+            banner_shift = self._banner_h
+            if self._banner_h:
+                banner_shift = max(0, self._banner_h - 1)
+            grid_y = placement.get("y", 0) + banner_shift
             grid_x = placement.get("x", 0)
             grid_h = placement.get("height", 10)
             if self._banner_h:
-                grid_h = max(4, grid_h - self._banner_h)
+                grid_h = max(4, grid_h - banner_shift)
 
             if HAS_CXGRID:
                 columns = []
