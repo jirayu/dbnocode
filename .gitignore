@@ -45,7 +45,6 @@ thai_*_side*.json
 .test_tmp/
 .tmp/
 temp/
-graphify-out/
 
 # Logs
 crash.log
